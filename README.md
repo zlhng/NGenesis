@@ -14,7 +14,22 @@ One offline CLI to **connect, capture, partition, replay, export and simulate** 
 
 No internet on the target? Run `tools\fetch_offline.bat` on a connected PC and copy `offline\` across.
 
-## Quick tour
+## GUI
+
+Double-click **`gui.bat`** (or `bustap gui`). Run as administrator for the Connect tab and USB capture.
+
+| Tab | What you do there |
+| --- | --- |
+| Setup | See which tools/services are missing, start Npcap/USBPcap, list interfaces, COM ports, VMs |
+| Capture | Tick interfaces, add serial taps, set rotation, Start/Stop, drop markers while it runs |
+| Sessions | Browse recordings, double-click a file to open it in Wireshark, split, slice between markers, export |
+| Replay | Send recorded serial frames or TCP payloads and see match/diff per step |
+| Simulate | Learn a device from a capture (or rules / Python handler) and answer on COM, TCP or a VM UART |
+| Connect | Create com0com pairs, set a VirtualBox UART mode, add an IP alias |
+
+The GUI uses tkinter (part of the standard Python installer on Windows) and the same modules as the CLI.
+
+## Command line (quick tour)
 
 ```bat
 bustap doctor

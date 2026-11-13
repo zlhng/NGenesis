@@ -242,6 +242,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"bustap {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    g = sub.add_parser("gui", help="open the desktop GUI")
+    g.set_defaults(fn=lambda a: __import__("bustap.gui", fromlist=["main"]).main())
+
     d = sub.add_parser("doctor", help="check external tools, services, rights")
     d.add_argument("--json", action="store_true")
     d.set_defaults(fn=cmd_doctor)

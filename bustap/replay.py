@@ -68,7 +68,7 @@ def run_steps(steps: List[Step], send: Callable[[bytes], None], recv: Callable[[
 
 
 def replay_serial(path: str, port: str, baud: int, direction: str = "tx", speed: float = 1.0,
-                  iface: Optional[str] = None, reply_timeout: float = 1.0) -> dict:
+                  iface: Optional[str] = None, reply_timeout: float = 1.0, log=print) -> dict:
     send_dir = DIR_OUTBOUND if direction == "tx" else DIR_INBOUND
     steps = steps_from_frames(serial_frames(path, iface), send_dir)
     ser = open_port(port, baud, 0.01)
@@ -78,13 +78,13 @@ def replay_serial(path: str, port: str, baud: int, direction: str = "tx", speed:
         return ser.read(ser.in_waiting or 1)
 
     try:
-        return run_steps(steps, ser.write, recv, speed, reply_timeout)
+        return run_steps(steps, ser.write, recv, speed, reply_timeout, log)
     finally:
         ser.close()
 
 
 def replay_tcp(path: str, server_port: int, to: str, speed: float = 1.0,
-               server_ip: Optional[str] = None, reply_timeout: float = 1.0) -> dict:
+               server_ip: Optional[str] = None, reply_timeout: float = 1.0, log=print) -> dict:
     host, port = to.rsplit(":", 1)
     steps = steps_from_frames(conversation(path, server_port, server_ip), DIR_OUTBOUND)
     sock = socket.create_connection((host, int(port)), timeout=5)
@@ -97,6 +97,6 @@ def replay_tcp(path: str, server_port: int, to: str, speed: float = 1.0,
             return b""
 
     try:
-        return run_steps(steps, sock.sendall, recv, speed, reply_timeout)
+        return run_steps(steps, sock.sendall, recv, speed, reply_timeout, log)
     finally:
         sock.close()

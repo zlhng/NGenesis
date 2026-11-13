@@ -205,5 +205,39 @@ class BridgeCaptureTests(unittest.TestCase):
         self.assertEqual(json.load(open(os.path.join(s.dir, "session.json")))["sources"][0]["kind"], "serial")
 
 
+class GuiSmokeTest(unittest.TestCase):
+    """Builds every tab and runs learn -> simulate -> replay through the GUI.
+    Skipped when tkinter or a display is missing (run under xvfb-run on Linux)."""
+
+    def test_gui_simulate_replay(self):
+        try:
+            import tkinter
+            tkinter.Tk().destroy()
+        except Exception:
+            self.skipTest("tkinter/display not available")
+        from bustap.gui import App
+        tmp = tempfile.mkdtemp()
+        f = os.path.join(tmp, "eth.pcapng")
+        tcp_capture(f)
+        app = App()
+        port = free_port()
+        app.sm_src.set("learn"); app.sm_learn.set(f); app.sm_lport.set("502")
+        app.sm_tr.set("listen"); app.sm_listen.set(f"127.0.0.1:{port}")
+        app._start_sim()
+        end = time.time() + 0.8
+        while time.time() < end:
+            app.update(); time.sleep(0.02)
+        app.rp_file.set(f); app.rp_mode.set("tcp"); app.rp_sport.set("502")
+        app.rp_to.set(f"127.0.0.1:{port}"); app.rp_timeout.set("0.3")
+        app._replay()
+        end = time.time() + 3
+        while time.time() < end and "match" not in app.rp_result.get():
+            app.update(); time.sleep(0.02)
+        app._stop_sim()
+        result = app.rp_result.get()
+        app.destroy()
+        self.assertIn("2 match", result)
+
+
 if __name__ == "__main__":
     unittest.main()
