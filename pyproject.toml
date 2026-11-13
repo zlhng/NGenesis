@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bustap"
+version = "0.1.0"
+description = "Connect, capture, partition, replay, export and simulate Ethernet/USB/RS232 traffic (offline)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["pyserial>=3.5"]
+
+[project.scripts]
+bustap = "bustap.cli:main"
+
+[tool.setuptools]
+packages = ["bustap"]

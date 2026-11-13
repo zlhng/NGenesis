@@ -1,0 +1,237 @@
+"""Capture sessions: start/stop all sources, markers, split and slice."""
+from __future__ import annotations
+
+import datetime as dt
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from typing import List, Optional
+
+from . import tools
+from .pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_USER0, Interface,
+                     RotatingWriter, copy_window, split_by_time)
+from .serialio import MonitorReader, SerialBridge, default_gap_ms
+
+
+def _safe(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", s).strip("_") or "x"
+
+
+def _now_iso(t: Optional[float] = None) -> str:
+    return dt.datetime.fromtimestamp(t if t is not None else time.time()).isoformat(timespec="milliseconds")
+
+
+class SerialSpec:
+    """APP:DEV@baud  e.g. CNCB0:COM1@115200  (app opens the other end of the com0com pair)."""
+
+    def __init__(self, text: str):
+        # a port is a name (COM1, CNCB0, /dev/ttyS0) or a pyserial URL (socket://host:port)
+        port = r"(?:[a-z]+://[^:@]+:\d+|[^:@]+)"
+        m = re.fullmatch(rf"({port}):({port})(?:@(\d+))?", text.strip())
+        if not m:
+            raise SystemExit(f"error: bad --serial '{text}', expected APP_PORT:DEVICE_PORT@baud")
+        self.app, self.dev = m.group(1), m.group(2)
+        self.baud = int(m.group(3) or 9600)
+
+
+class Session:
+    def __init__(self, root: str, name: str):
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.dir = os.path.abspath(os.path.join(root, f"{_safe(name)}_{stamp}"))
+        os.makedirs(self.dir, exist_ok=True)
+        self.meta = {"name": name, "dir": self.dir, "started": None, "stopped": None,
+                     "sources": [], "files": [], "tool": "bustap"}
+        self.procs: List[subprocess.Popen] = []
+        self.serial_objs: list = []
+        self.writers: List[RotatingWriter] = []
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------ sources
+    def add_dumpcap(self, iface: str, kind: str, rotate_sec: int, rotate_mb: int) -> None:
+        if kind == "usb":
+            exe = tools.find("tshark") or tools.need("dumpcap")   # tshark runs the USBPcap extcap
+        else:
+            exe = tools.need("dumpcap")
+        out = os.path.join(self.dir, f"{kind}_{_safe(iface)}.pcapng")
+        args = [exe, "-i", iface, "-w", out, "-q"]
+        if rotate_sec:
+            args += ["-b", f"duration:{rotate_sec}"]
+        if rotate_mb:
+            args += ["-b", f"filesize:{rotate_mb * 1000}"]
+        if os.path.basename(exe).lower().startswith("tshark"):
+            args.insert(1, "-Q")
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if tools.IS_WIN else 0
+        p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             creationflags=flags)
+        self.procs.append(p)
+        self.meta["sources"].append({"kind": kind, "iface": iface, "cmd": args})
+
+    def _serial_writer(self, spec: SerialSpec, rotate_sec: int, rotate_mb: int) -> RotatingWriter:
+        itf = Interface(LINKTYPE_USER0, name=spec.dev,
+                        description=f"BusTap serial {spec.app}<->{spec.dev} @{spec.baud}")
+        w = RotatingWriter(os.path.join(self.dir, f"serial_{_safe(spec.dev)}"), [itf],
+                           rotate_sec, rotate_mb * 1_000_000)
+        self.writers.append(w)
+        return w
+
+    def _sink(self, w: RotatingWriter, echo: bool):
+        def sink(ts: float, direction: int, data: bytes) -> None:
+            with self._lock:
+                w.write(0, ts, data, direction)
+            if echo:
+                arrow = "TX ->" if direction == DIR_OUTBOUND else "RX <-"
+                print(f"{_now_iso(ts)} {arrow} {data.hex(' ')}", flush=True)
+        return sink
+
+    def add_serial_bridge(self, spec: SerialSpec, gap_ms: Optional[float], rotate_sec: int,
+                          rotate_mb: int, echo: bool) -> None:
+        w = self._serial_writer(spec, rotate_sec, rotate_mb)
+        b = SerialBridge(spec.app, spec.dev, spec.baud, self._sink(w, echo), gap_ms).start()
+        self.serial_objs.append(b)
+        self.meta["sources"].append({"kind": "serial", "backend": "bridge", "app": spec.app,
+                                     "dev": spec.dev, "baud": spec.baud,
+                                     "gap_ms": gap_ms or default_gap_ms(spec.baud)})
+
+    def add_serial_hub4com(self, spec: SerialSpec, mon: str, gap_ms: Optional[float],
+                           rotate_sec: int, rotate_mb: int, echo: bool) -> None:
+        """mon = 'CNCB1=COM21,CNCB2=COM22': hub4com writes TX copy to CNCB1, RX copy to CNCB2;
+        BusTap reads the other ends COM21 / COM22."""
+        try:
+            (tx_hub, tx_read), (rx_hub, rx_read) = [x.split("=") for x in mon.split(",")]
+        except ValueError:
+            raise SystemExit("error: --hub-mon must be TXHUB=TXREAD,RXHUB=RXREAD, e.g. CNCB1=COM21,CNCB2=COM22")
+        exe = tools.need("hub4com")
+        dev = lambda p: p if p.startswith("\\\\.\\") else "\\\\.\\" + p
+        args = [exe, f"--baud={spec.baud}", "--route=0:1", "--route=1:0", "--route=0:2",
+                "--route=1:3", dev(spec.app), dev(spec.dev), dev(tx_hub), dev(rx_hub)]
+        self.procs.append(subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+        time.sleep(0.5)
+        w = self._serial_writer(spec, rotate_sec, rotate_mb)
+        sink = self._sink(w, echo)
+        self.serial_objs.append(MonitorReader(tx_read, spec.baud, DIR_OUTBOUND, sink, gap_ms).start())
+        self.serial_objs.append(MonitorReader(rx_read, spec.baud, DIR_INBOUND, sink, gap_ms).start())
+        self.meta["sources"].append({"kind": "serial", "backend": "hub4com", "app": spec.app,
+                                     "dev": spec.dev, "baud": spec.baud, "monitor": mon,
+                                     "cmd": args})
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        self.meta["started"] = time.time()
+        self.meta["started_iso"] = _now_iso(self.meta["started"])
+        self.save()
+
+    def mark(self, label: str, t: Optional[float] = None) -> None:
+        add_marker(self.dir, label, t)
+
+    def stop(self) -> None:
+        for s in self.serial_objs:
+            s.stop()
+        for w in self.writers:
+            w.close()
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            err = p.stderr.read().decode(errors="replace").strip() if p.stderr else ""
+            if p.returncode not in (0, 1, None, -15, 15) and err:
+                print(f"warning: capture process said: {err[:400]}", file=sys.stderr)
+        self.meta["stopped"] = time.time()
+        self.meta["stopped_iso"] = _now_iso(self.meta["stopped"])
+        self.save()
+
+    def save(self) -> None:
+        self.meta["files"] = list_captures(self.dir)
+        with open(os.path.join(self.dir, "session.json"), "w") as f:
+            json.dump(self.meta, f, indent=2)
+
+
+# ---------------------------------------------------------------- helpers on a session dir
+
+def list_captures(session_dir: str) -> List[str]:
+    files = []
+    for pat in ("*.pcapng", "*.pcap"):
+        files += glob.glob(os.path.join(session_dir, pat))
+    return sorted(os.path.basename(f) for f in files)
+
+
+def load_meta(session_dir: str) -> dict:
+    p = os.path.join(session_dir, "session.json")
+    if not os.path.exists(p):
+        raise SystemExit(f"error: {session_dir} is not a BusTap session (no session.json)")
+    with open(p) as f:
+        return json.load(f)
+
+
+def add_marker(session_dir: str, label: str, t: Optional[float] = None) -> dict:
+    m = {"t": t if t is not None else time.time(), "label": label}
+    m["iso"] = _now_iso(m["t"])
+    with open(os.path.join(session_dir, "markers.jsonl"), "a") as f:
+        f.write(json.dumps(m) + "\n")
+    return m
+
+
+def read_markers(session_dir: str) -> List[dict]:
+    p = os.path.join(session_dir, "markers.jsonl")
+    if not os.path.exists(p):
+        return []
+    with open(p) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def resolve_time(session_dir: str, spec: Optional[str]) -> Optional[float]:
+    """A marker label, '+12.5' (seconds after session start), an epoch, or an ISO time."""
+    if spec is None:
+        return None
+    for m in read_markers(session_dir):
+        if m["label"] == spec:
+            return float(m["t"])
+    if spec.startswith("+"):
+        return float(load_meta(session_dir)["started"]) + float(spec[1:])
+    try:
+        return float(spec)
+    except ValueError:
+        pass
+    try:
+        return dt.datetime.fromisoformat(spec).timestamp()
+    except ValueError:
+        raise SystemExit(f"error: '{spec}' is not a marker, +seconds, epoch or ISO time")
+
+
+def slice_session(session_dir: str, t_from: Optional[str], t_to: Optional[str]) -> str:
+    a, b = resolve_time(session_dir, t_from), resolve_time(session_dir, t_to)
+    name = f"slice_{_safe(t_from or 'start')}_to_{_safe(t_to or 'end')}"
+    out_dir = os.path.join(session_dir, "slices", name)
+    os.makedirs(out_dir, exist_ok=True)
+    meta = load_meta(session_dir)
+    total = 0
+    for f in list_captures(session_dir):
+        total += copy_window(os.path.join(session_dir, f), os.path.join(out_dir, f), a, b)
+    sub = dict(meta, dir=out_dir, parent=session_dir, window=[a, b], name=name,
+               files=list_captures(out_dir))
+    with open(os.path.join(out_dir, "session.json"), "w") as fh:
+        json.dump(sub, fh, indent=2)
+    with open(os.path.join(out_dir, "markers.jsonl"), "w") as fh:
+        for m in read_markers(session_dir):
+            if (a is None or m["t"] >= a) and (b is None or m["t"] < b):
+                fh.write(json.dumps(m) + "\n")
+    print(f"{total} packets -> {out_dir}")
+    return out_dir
+
+
+def split_session(session_dir: str, every_sec: float) -> List[str]:
+    out_dir = os.path.join(session_dir, "split")
+    os.makedirs(out_dir, exist_ok=True)
+    made = []
+    for f in list_captures(session_dir):
+        stem = os.path.splitext(f)[0]
+        made += split_by_time(os.path.join(session_dir, f), os.path.join(out_dir, stem), every_sec)
+    return made

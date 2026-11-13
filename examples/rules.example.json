@@ -1,0 +1,10 @@
+{
+  "default_reply": null,
+  "rules": [
+    {"name": "read-status", "match": {"hex": "01 03 00 00 00 01 84 0A"},
+     "reply": {"hex": "01 03 02 00 01 79 84"}, "delay_ms": 5},
+    {"name": "ping", "match": {"regex": "^PING\\r\\n$"}, "reply": {"text": "PONG\r\n"}},
+    {"name": "cycle", "match": {"prefix_hex": "AA 55"},
+     "replies": [{"hex": "AA 55 00"}, {"hex": "AA 55 01"}]}
+  ]
+}
