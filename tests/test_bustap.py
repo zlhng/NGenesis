@@ -16,7 +16,7 @@ from bustap import export, netparse, replay, session, simulate  # noqa: E402
 from bustap.pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_ETHERNET, LINKTYPE_USER0,  # noqa: E402
                            Interface, PcapngWriter, copy_window, read_interfaces,
                            read_packets, split_by_time)
-from bustap.serialio import Framer  # noqa: E402
+from bustap.serialio import Framer, TimeOrder  # noqa: E402
 
 REQ, REP = bytes.fromhex("01 03 00 00 00 01 84 0a"), bytes.fromhex("01 03 02 00 2a 38 5b")
 
@@ -86,6 +86,19 @@ class PcapngTests(unittest.TestCase):
         fr.feed(b"ef", 0.02)
         fr.flush()
         self.assertEqual(got, [b"abcd", b"ef"])
+
+
+class TimeOrderTests(unittest.TestCase):
+    def test_reply_emitted_first_is_still_written_after_its_request(self):
+        got = []
+        order = TimeOrder(lambda ts, d, data: got.append((ts, d, data)))
+        tx, rx = order.framer(DIR_OUTBOUND, 0.005), order.framer(DIR_INBOUND, 0.005)
+        tx.feed(b"req", now=1.000)
+        rx.feed(b"rep", now=1.001)
+        rx.tick(now=1.100)                       # the reply's gap is noticed first
+        self.assertEqual(got, [])                # held: the request is still buffered
+        tx.tick(now=1.100)
+        self.assertEqual(got, [(1.000, DIR_OUTBOUND, b"req"), (1.001, DIR_INBOUND, b"rep")])
 
 
 class NetTests(unittest.TestCase):

@@ -63,6 +63,50 @@ class Framer:
         self.sink(self.t0, self.direction, data)
 
 
+class TimeOrder:
+    """Passes the frames of several Framers to one sink in timestamp order.
+
+    Every direction is framed on its own thread, so a short reply can be emitted before the
+    request that caused it. A frame is held back while another framer still buffers an
+    earlier one; replay and learn rely on the file being in time order.
+    """
+
+    def __init__(self, sink: FrameSink):
+        self.sink = sink
+        self.framers: list = []
+        self.held: list = []
+        self.lock = threading.Lock()
+        self._clock = threading.Lock()
+        self._last = 0.0
+
+    def now(self) -> float:
+        """Wall-clock time that never repeats or goes back, whatever the timer resolution."""
+        with self._clock:
+            self._last = max(time.time(), self._last + 1e-6)
+            return self._last
+
+    def framer(self, direction: int, gap_s: float) -> Framer:
+        f = Framer(direction, gap_s, self._push)
+        self.framers.append(f)
+        return f
+
+    def _push(self, ts: float, direction: int, data: bytes) -> None:
+        with self.lock:
+            self.held.append((ts, direction, data))
+            self._release()
+
+    def release(self) -> None:
+        with self.lock:
+            self._release()
+
+    def _release(self) -> None:
+        pending = [f.t0 for f in self.framers if f.buf]
+        horizon = min(pending) if pending else float("inf")
+        self.held.sort(key=lambda fr: fr[0])
+        while self.held and self.held[0][0] <= horizon:
+            self.sink(*self.held.pop(0))
+
+
 class SerialBridge:
     """Forwards bytes between the app-side port and the device port, framing both ways.
 
@@ -77,8 +121,9 @@ class SerialBridge:
         poll = min(self.gap_s / 2, 0.005)
         self.app = open_port(app_port, baud, poll)
         self.dev = open_port(dev_port, baud, poll)
-        self.tx = Framer(DIR_OUTBOUND, self.gap_s, sink)
-        self.rx = Framer(DIR_INBOUND, self.gap_s, sink)
+        self.order = TimeOrder(sink)
+        self.tx = self.order.framer(DIR_OUTBOUND, self.gap_s)
+        self.rx = self.order.framer(DIR_INBOUND, self.gap_s)
         self._stop = threading.Event()
         self._threads = [
             threading.Thread(target=self._pump, args=(self.app, self.dev, self.tx), daemon=True),
@@ -100,8 +145,9 @@ class SerialBridge:
                     return
                 raise
             if data:
+                now = self.order.now()     # stamp before forwarding: the reply must be later
                 dst.write(data)
-                framer.feed(data)
+                framer.feed(data, now)
                 self.bytes[framer.direction] += len(data)
             else:
                 framer.tick()
@@ -112,6 +158,7 @@ class SerialBridge:
             t.join(timeout=1)
         self.tx.flush()
         self.rx.flush()
+        self.order.release()
         for p in (self.app, self.dev):
             try:
                 p.close()
@@ -123,10 +170,12 @@ class MonitorReader:
     """Reads one monitor port (hub4com copy of one direction) and frames it."""
 
     def __init__(self, port: str, baud: int, direction: int, sink: FrameSink,
-                 gap_ms: Optional[float] = None):
+                 gap_ms: Optional[float] = None, order: Optional[TimeOrder] = None):
+        """Give both directions the same `order` (then `sink` is unused) to keep time order."""
         gap_s = (gap_ms if gap_ms else default_gap_ms(baud)) / 1000.0
         self.port = open_port(port, baud, min(gap_s / 2, 0.005))
-        self.framer = Framer(direction, gap_s, sink)
+        self.order = order
+        self.framer = order.framer(direction, gap_s) if order else Framer(direction, gap_s, sink)
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
 
@@ -141,7 +190,7 @@ class MonitorReader:
             except Exception:
                 return
             if data:
-                self.framer.feed(data)
+                self.framer.feed(data, self.order.now() if self.order else None)
             else:
                 self.framer.tick()
 
@@ -149,6 +198,8 @@ class MonitorReader:
         self._stop.set()
         self._t.join(timeout=1)
         self.framer.flush()
+        if self.order:
+            self.order.release()
         try:
             self.port.close()
         except Exception:

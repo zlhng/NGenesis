@@ -15,7 +15,7 @@ from typing import List, Optional
 from . import tools
 from .pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_USER0, Interface,
                      RotatingWriter, copy_window, split_by_time)
-from .serialio import MonitorReader, SerialBridge, default_gap_ms
+from .serialio import MonitorReader, SerialBridge, TimeOrder, default_gap_ms
 
 
 def _safe(s: str) -> str:
@@ -113,8 +113,11 @@ class Session:
         time.sleep(0.5)
         w = self._serial_writer(spec, rotate_sec, rotate_mb)
         sink = self._sink(w, echo)
-        self.serial_objs.append(MonitorReader(tx_read, spec.baud, DIR_OUTBOUND, sink, gap_ms).start())
-        self.serial_objs.append(MonitorReader(rx_read, spec.baud, DIR_INBOUND, sink, gap_ms).start())
+        order = TimeOrder(sink)
+        self.serial_objs.append(
+            MonitorReader(tx_read, spec.baud, DIR_OUTBOUND, sink, gap_ms, order).start())
+        self.serial_objs.append(
+            MonitorReader(rx_read, spec.baud, DIR_INBOUND, sink, gap_ms, order).start())
         self.meta["sources"].append({"kind": "serial", "backend": "hub4com", "app": spec.app,
                                      "dev": spec.dev, "baud": spec.baud, "monitor": mon,
                                      "cmd": args})
@@ -172,7 +175,9 @@ def load_meta(session_dir: str) -> dict:
 
 
 def add_marker(session_dir: str, label: str, t: Optional[float] = None) -> dict:
-    m = {"t": t if t is not None else time.time(), "label": label}
+    # same microsecond precision as packet timestamps, so a frame stamped at the very instant
+    # of the marker is not sliced off by sub-microsecond rounding
+    m = {"t": round(t if t is not None else time.time(), 6), "label": label}
     m["iso"] = _now_iso(m["t"])
     with open(os.path.join(session_dir, "markers.jsonl"), "a") as f:
         f.write(json.dumps(m) + "\n")
