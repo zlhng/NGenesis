@@ -40,7 +40,8 @@ class SerialSpec:
 
 
 class Session:
-    def __init__(self, root: str, name: str):
+    def __init__(self, root: str, name: str, log=print):
+        self.log = log
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.dir = os.path.abspath(os.path.join(root, f"{_safe(name)}_{stamp}"))
         os.makedirs(self.dir, exist_ok=True)
@@ -85,7 +86,7 @@ class Session:
                 w.write(0, ts, data, direction)
             if echo:
                 arrow = "TX ->" if direction == DIR_OUTBOUND else "RX <-"
-                print(f"{_now_iso(ts)} {arrow} {data.hex(' ')}", flush=True)
+                self.log(f"{_now_iso(ts)} {arrow} {data.hex(' ')}")
         return sink
 
     def add_serial_bridge(self, spec: SerialSpec, gap_ms: Optional[float], rotate_sec: int,
@@ -146,7 +147,7 @@ class Session:
                 p.kill()
             err = p.stderr.read().decode(errors="replace").strip() if p.stderr else ""
             if p.returncode not in (0, 1, None, -15, 15) and err:
-                print(f"warning: capture process said: {err[:400]}", file=sys.stderr)
+                self.log(f"warning: capture process said: {err[:400]}")
         self.meta["stopped"] = time.time()
         self.meta["stopped_iso"] = _now_iso(self.meta["stopped"])
         self.save()

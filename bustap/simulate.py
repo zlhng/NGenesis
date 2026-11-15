@@ -215,8 +215,10 @@ class Simulator:
 
     def stop(self) -> None:
         self._stop.set()
-        if self.rec:
-            self.rec.close()
+        with self._wlock:
+            if self.rec:
+                self.rec.close()
+                self.rec = None
 
 
 def load_rules(path: str) -> dict:

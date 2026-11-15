@@ -14,7 +14,22 @@ One offline CLI to **connect, capture, partition, replay, export and simulate** 
 
 No internet on the target? Run `tools\fetch_offline.bat` on a connected PC and copy `offline\` across.
 
-## Quick tour
+## GUI
+
+Double-click **`gui.bat`** (or `bustap gui`). Run as administrator for the Connect tab and USB capture.
+
+| Tab | What you do there |
+| --- | --- |
+| Setup | See which tools/services are missing, start Npcap/USBPcap, list interfaces, COM ports, VMs |
+| Capture | Tick interfaces, add serial taps, set rotation, Start/Stop, drop markers while it runs |
+| Sessions | Browse recordings, double-click a file to open it in Wireshark, split, slice between markers, export |
+| Replay | Send recorded serial frames or TCP payloads and see match/diff per step |
+| Simulate | Learn a device from a capture (or rules / Python handler) and answer on COM, TCP or a VM UART |
+| Connect | Create com0com pairs, set a VirtualBox UART mode, add an IP alias |
+
+The GUI uses tkinter (part of the standard Python installer on Windows) and the same modules as the CLI.
+
+## Command line (quick tour)
 
 ```bat
 bustap doctor
@@ -46,17 +61,6 @@ bustap simulate --learn sessions\...\serial_COM1_00001.pcapng --serial COM11 --b
 bustap simulate --rules examples\rules.example.json --listen 192.168.0.11:502
 bustap simulate --handler examples\handler_example.py --connect 127.0.0.1:5555   :: VirtualBox UART
 ```
-
-## GUI
-
-```bat
-bustap gui            :: or bustap-gui after pip install, or gui.bat from source
-```
-
-A tkinter window (standard library, nothing extra to install) with one form per command. Each form
-shows the exact `bustap ...` command line it will run, streams the output into a log, and has
-**Stop** (clean stop, files are finalized) and, while capturing, a **Marker** box. Commands that
-change the PC (`connect ...`, `service start`) ask for confirmation first.
 
 ## How serial is captured
 

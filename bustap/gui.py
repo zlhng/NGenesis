@@ -1,567 +1,816 @@
-"""BusTap graphical front end (tkinter, stdlib only).
-
-The GUI is a thin shell: every page is a form that builds a `bustap` command line and runs it
-as a child process, so the CLI stays the single place where behaviour lives. The form
-definitions (`PAGES`), `build_argv()` and `Runner` have no tkinter dependency and are tested
-without a display.
-"""
+"""BusTap desktop GUI (tkinter, stdlib only). Start with: bustap gui  (or gui.bat)."""
 from __future__ import annotations
 
+import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+from typing import Callable, List, Optional
 
-Value = Union[str, bool]
+from . import __version__, tools
 
-# field kinds
-TEXT, CHOICE, BOOL, FILE, DIR, SAVE = "text", "choice", "bool", "file", "dir", "save"
-MULTI_SEP = ";"
-
-
-@dataclass(frozen=True)
-class Field:
-    dest: str                       # key in the values dict
-    label: str
-    flag: Optional[str] = None      # None = positional argument
-    kind: str = TEXT
-    default: Value = ""
-    choices: Tuple[str, ...] = ()
-    required: bool = False
-    multi: bool = False             # several values separated by ';' -> flag repeated
-    hint: str = ""
+PAD = {"padx": 6, "pady": 4}
 
 
-@dataclass(frozen=True)
-class Page:
-    key: str
-    group: str
-    title: str
-    prefix: Tuple[str, ...]         # sub-command words before the options
-    fields: Tuple[Field, ...] = ()
-    about: str = ""
-    markers: bool = False           # accepts marker labels on stdin while running
+def open_path(path: str) -> None:
+    if tools.IS_WIN:
+        os.startfile(path)  # type: ignore[attr-defined]
+    else:
+        subprocess.Popen(["xdg-open", path])
 
 
-_CAPTURE_FILE = Field("capture", "Capture file", kind=FILE, required=True, hint=".pcapng / .pcap")
-_SESSION = Field("session", "Session folder", kind=DIR, required=True)
-_SPEED = Field("speed", "Speed factor", "--speed", default="1.0")
-_REPLY_TIMEOUT = Field("reply_timeout", "Reply timeout (s)", "--reply-timeout", default="1.0")
+class LogBox(ScrolledText):
+    MAX_LINES = 5000
 
-PAGES: Tuple[Page, ...] = (
-    Page("doctor", "Setup", "Doctor", ("doctor",),
-         (Field("json", "JSON output", "--json", BOOL, False),),
-         "Check external tools, driver services and rights."),
-    Page("list", "Setup", "List devices", ("list",),
-         (Field("what", "What", "--what", default="ifaces,com,vms", hint="ifaces,com,vms"),),
-         "Capture interfaces, COM ports, com0com pairs and VirtualBox VMs."),
-    Page("service", "Setup", "Driver services", ("service",),
-         (Field("action", "Action", kind=CHOICE, default="status", choices=("status", "start")),),
-         "Npcap / USBPcap driver service state. 'start' changes the machine and asks first."),
+    def __init__(self, master, **kw):
+        super().__init__(master, height=10, wrap="none", font=("Consolas", 9), **kw)
+        self.configure(state="disabled")
 
-    Page("connect_com0com", "Connect", "com0com pair", ("connect", "com0com"),
-         (Field("pair", "Create pair", "--pair", hint="COM10,COM11"),
-          Field("remove", "Remove pair number", "--remove", hint="N"),
-          Field("no_emu_baud", "No baud-rate emulation", "--no-emu-baud", BOOL, False)),
-         "Leave both fields empty to only list the existing pairs."),
-    Page("connect_vm", "Connect", "VM serial port", ("connect", "vm"),
-         (Field("vm", "VM name", "--vm", required=True),
-          Field("uart", "UART", "--uart", CHOICE, "1", ("1", "2", "3", "4")),
-          Field("mode", "Mode", "--mode", CHOICE, "tcpserver",
-                ("tcpserver", "tcpclient", "server", "client", "device", "off"), required=True),
-          Field("port", "TCP server port", "--port", hint="5555"),
-          Field("address", "Address", "--address", hint=r"host:port, \\.\pipe\name or COM10")),
-         "Wire a VirtualBox VM UART to TCP, a named pipe or a host COM port."),
-    Page("connect_ip", "Connect", "IP alias", ("connect", "ip"),
-         (Field("nic", "Network adapter", "--nic", required=True, hint="Ethernet 2"),
-          Field("ip", "Address", "--ip", required=True, hint="192.168.0.11/24"),
-          Field("remove", "Remove instead of add", "--remove", BOOL, False)),
-         "Add or remove an extra IP address on an adapter (netsh)."),
+    def append(self, text: str) -> None:
+        self.configure(state="normal")
+        self.insert("end", text.rstrip("\n") + "\n")
+        lines = int(self.index("end-1c").split(".")[0])
+        if lines > self.MAX_LINES:
+            self.delete("1.0", f"{lines - self.MAX_LINES}.0")
+        self.see("end")
+        self.configure(state="disabled")
 
-    Page("capture", "Capture", "Record session", ("capture",),
-         (Field("name", "Session name", "--name", default="session"),
-          Field("out", "Sessions folder", "--out", DIR, "sessions"),
-          Field("eth", "Ethernet interfaces", "--eth", multi=True, hint="Ethernet 2 ; 3"),
-          Field("usb", "USB interfaces", "--usb", multi=True, hint=r"\\.\USBPcap1"),
-          Field("serial", "Serial taps", "--serial", multi=True, hint="CNCB0:COM1@115200"),
-          Field("serial_backend", "Serial backend", "--serial-backend", CHOICE, "bridge",
-                ("bridge", "hub4com")),
-          Field("hub_mon", "hub4com monitors", "--hub-mon", hint="CNCB1=COM21,CNCB2=COM22"),
-          Field("gap_ms", "Frame gap (ms)", "--gap-ms", hint="default 3.5 char times"),
-          Field("rotate_sec", "Rotate every (s)", "--rotate-sec", default="0"),
-          Field("rotate_mb", "Rotate every (MB)", "--rotate-mb", default="0"),
-          Field("duration", "Stop after (s)", "--duration", default="0"),
-          Field("quiet", "Don't print serial frames", "--quiet", BOOL, False)),
-         "Give at least one source. While it runs, type a label below to drop a marker.",
-         markers=True),
-
-    Page("mark", "Partition", "Add marker", ("mark",),
-         (_SESSION, Field("label", "Label", required=True)),
-         "Add a marker to a session (also works while it is being recorded)."),
-    Page("slice", "Partition", "Slice window", ("slice",),
-         (_SESSION,
-          Field("frm", "From", "--from", hint="marker label, +sec, epoch or ISO time"),
-          Field("to", "To", "--to", hint="marker label, +sec, epoch or ISO time")),
-         "Copy a window between markers or times into slices/."),
-    Page("split", "Partition", "Split by time", ("split",),
-         (_SESSION, Field("every_sec", "Window length (s)", "--every-sec", required=True)),
-         "Cut every capture of the session into fixed windows under split/."),
-
-    Page("replay_serial", "Replay", "Serial", ("replay", "serial"),
-         (_CAPTURE_FILE,
-          Field("port", "Port", "--port", required=True, hint="COM1"),
-          Field("baud", "Baud", "--baud", default="9600"),
-          Field("dir", "Act as", "--dir", CHOICE, "tx", ("tx", "rx"),
-                hint="tx = the app, rx = the device"),
-          Field("iface", "Only port name", "--iface"),
-          _SPEED, _REPLY_TIMEOUT),
-         "Resend captured serial frames with their timing and compare the replies."),
-    Page("replay_tcp", "Replay", "TCP", ("replay", "tcp"),
-         (_CAPTURE_FILE,
-          Field("server_port", "Server port in capture", "--server-port", required=True, hint="502"),
-          Field("server_ip", "Server IP in capture", "--server-ip"),
-          Field("to", "Connect to", "--to", required=True, hint="192.168.0.11:502"),
-          _SPEED, _REPLY_TIMEOUT),
-         "Resend captured TCP payloads on a new connection and compare the replies."),
-
-    Page("export", "Export", "Export", ("export",),
-         (Field("path", "Session folder", kind=DIR, required=True,
-                hint="or type the path of one capture file"),
-          Field("format", "Formats", "--format", default="csv", hint="csv,json,hex"),
-          Field("decode", "Decode with tshark", "--decode", BOOL, False),
-          Field("merge", "Also write merged.pcapng", "--merge", BOOL, False),
-          Field("out", "Output folder", "--out", DIR, hint="default: <session>/exports")),
-         "CSV / JSON / hex export and a merged timeline."),
-
-    Page("simulate", "Simulate", "Simulate device", ("simulate",),
-         (Field("serial", "Answer on serial port", "--serial", hint="COM11"),
-          Field("baud", "Baud", "--baud", default="9600"),
-          Field("listen", "or listen on", "--listen", hint="HOST:PORT"),
-          Field("connect", "or connect to", "--connect", hint="HOST:PORT (VirtualBox tcpserver)"),
-          Field("rules", "Rules file", "--rules", FILE, hint=".json"),
-          Field("learn", "Learn from capture", "--learn", FILE),
-          Field("server_port", "Server port (TCP learn)", "--server-port"),
-          Field("iface", "Port name (serial learn)", "--iface"),
-          Field("save_rules", "Save rules to", "--save-rules", SAVE),
-          Field("handler", "Python handler", "--handler", FILE, hint="handle(request) -> reply"),
-          Field("gap_ms", "Frame gap (ms)", "--gap-ms"),
-          Field("record", "Record traffic to", "--record", SAVE, hint=".pcapng")),
-         "Act as the device: answer from rules, a learned capture or a Python handler."),
-)
-
-PAGE_BY_KEY: Dict[str, Page] = {p.key: p for p in PAGES}
+    def clear(self) -> None:
+        self.configure(state="normal")
+        self.delete("1.0", "end")
+        self.configure(state="disabled")
 
 
-# ---------------------------------------------------------------- command building
-
-def defaults(page: Page) -> Dict[str, Value]:
-    return {f.dest: f.default for f in page.fields}
-
-
-def build_argv(page: Page, values: Dict[str, Value]) -> List[str]:
-    """Form values -> bustap arguments. Raises ValueError naming a missing required field."""
-    argv: List[str] = list(page.prefix)
-    positional: List[str] = []
-    for f in page.fields:
-        v = values.get(f.dest, f.default)
-        if f.kind == BOOL:
-            if v is True or v == "1":
-                argv.append(f.flag or "")
-            continue
-        text = str(v).strip()
-        if not text:
-            if f.required:
-                raise ValueError(f"'{f.label}' is required")
-            continue
-        if f.flag is None:
-            positional.append(text)
-        elif f.multi:
-            for part in (x.strip() for x in text.split(MULTI_SEP)):
-                if part:
-                    argv += [f.flag, part]
-        elif text != f.default or f.required:
-            argv += [f.flag, text]
-    return argv + positional
+def labeled(parent, text: str, var: tk.Variable, width: int = 12, row: int = 0, col: int = 0,
+            values: Optional[List[str]] = None) -> ttk.Widget:
+    ttk.Label(parent, text=text).grid(row=row, column=col, sticky="w", **PAD)
+    w = ttk.Combobox(parent, textvariable=var, width=width, values=values or []) if values is not None \
+        else ttk.Entry(parent, textvariable=var, width=width)
+    w.grid(row=row, column=col + 1, sticky="we", **PAD)
+    return w
 
 
-def changes_machine(argv: Sequence[str]) -> bool:
-    """True for commands that modify the PC; the GUI asks before running those."""
-    argv = list(argv)
-    if argv[:2] == ["service", "start"]:
-        return True
-    if argv[:1] == ["connect"]:
-        listing_only = (len(argv) > 1 and argv[1] == "com0com"
-                        and "--pair" not in argv and "--remove" not in argv)
-        return not listing_only
-    return False
+def browse_row(parent, text: str, var: tk.StringVar, row: int, mode: str = "open",
+               filetypes=(("Captures", "*.pcapng *.pcap"), ("All files", "*.*")), width: int = 50):
+    ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w", **PAD)
+    ttk.Entry(parent, textvariable=var, width=width).grid(row=row, column=1, columnspan=3, sticky="we", **PAD)
+
+    def pick():
+        if mode == "dir":
+            p = filedialog.askdirectory(initialdir=var.get() or ".")
+        elif mode == "save":
+            p = filedialog.asksaveasfilename(filetypes=filetypes)
+        else:
+            p = filedialog.askopenfilename(filetypes=filetypes)
+        if p:
+            var.set(p)
+    ttk.Button(parent, text="Browse…", command=pick).grid(row=row, column=4, **PAD)
 
 
-def command_line(argv: Sequence[str]) -> str:
-    return "bustap " + subprocess.list2cmdline(list(argv))
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(f"BusTap {__version__} — capture · replay · simulate")
+        self.geometry("1040x720")
+        self.minsize(900, 600)
+        self.q: "queue.Queue[tuple]" = queue.Queue()
+        self.status = tk.StringVar(value="ready")
+        self.sessions_root = tk.StringVar(value=os.path.abspath("sessions"))
+        self._ifaces: List[tuple] = []
+        self.capture_session = None
+        self.sim = None
+        self.sim_thread: Optional[threading.Thread] = None
 
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True)
+        self.nb = nb
+        for name, builder in (("Setup", self._tab_setup), ("Capture", self._tab_capture),
+                              ("Sessions", self._tab_sessions), ("Replay", self._tab_replay),
+                              ("Simulate", self._tab_simulate), ("Connect", self._tab_connect)):
+            f = ttk.Frame(nb)
+            nb.add(f, text=name)
+            builder(f)
+        ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(100, self._drain)
+        self.after(200, self.refresh_setup)
 
-# ---------------------------------------------------------------- child process
+    # ------------------------------------------------------------ plumbing
+    def logger(self, box: LogBox) -> Callable[[str], None]:
+        return lambda text: self.q.put((box, str(text)))
 
-class Runner:
-    """Runs `python -m bustap <argv>` and feeds its output to `events`.
+    def ui(self, fn: Callable[[], None]) -> None:
+        """Schedule fn on the Tk thread (safe to call from worker threads)."""
+        self.q.put((None, fn))
 
-    events gets ("out", line) for every output line and finally ("exit", returncode).
-    """
-
-    def __init__(self, argv: Sequence[str], cwd: Optional[str] = None):
-        self.argv = list(argv)
-        self.cwd = cwd
-        self.events: "queue.Queue[Tuple[str, Union[str, int]]]" = queue.Queue()
-        self.proc: Optional[subprocess.Popen] = None
-        self._lock = threading.Lock()
-
-    def start(self) -> None:
-        from .cli import CONTROL_ENV
-        env = dict(os.environ)
-        src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        env["PYTHONPATH"] = os.pathsep.join(x for x in (src, env.get("PYTHONPATH", "")) if x)
-        env["PYTHONIOENCODING"] = "utf-8"
-        env[CONTROL_ENV] = "1"
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.proc = subprocess.Popen(
-            [_python_exe(), "-u", "-m", "bustap", *self.argv], cwd=self.cwd, env=env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            creationflags=flags)
-        threading.Thread(target=self._pump, daemon=True).start()
-
-    def _pump(self) -> None:
-        assert self.proc and self.proc.stdout
-        for raw in self.proc.stdout:
-            self.events.put(("out", raw.decode("utf-8", errors="replace").rstrip("\r\n")))
-        self.events.put(("exit", self.proc.wait()))
-
-    def running(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
-
-    def send(self, line: str) -> bool:
-        """Write one line to the child's stdin (a marker label, or 'q')."""
-        with self._lock:
-            if not self.running() or not self.proc or not self.proc.stdin:
-                return False
-            try:
-                self.proc.stdin.write((line.replace("\n", " ") + "\n").encode("utf-8"))
-                self.proc.stdin.flush()
-                return True
-            except (OSError, ValueError):
-                return False
-
-    def stop(self, grace: float = 5.0) -> None:
-        """Ask the command to stop cleanly; kill it if it has not exited after `grace` s."""
-        self.send("q")
-        proc = self.proc
-
-        def reap() -> None:
-            if proc is None:
-                return
-            try:
-                proc.wait(grace)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        threading.Thread(target=reap, daemon=True).start()
-
-    def wait(self, timeout: Optional[float] = None) -> Optional[int]:
-        if self.proc is None:
-            return None
+    def _drain(self) -> None:
         try:
-            return self.proc.wait(timeout)
-        except subprocess.TimeoutExpired:
-            return None
-
-
-def _python_exe() -> str:
-    """The console interpreter, also when the GUI itself runs under pythonw.exe."""
-    exe = sys.executable
-    if os.path.basename(exe).lower() == "pythonw.exe":
-        console = os.path.join(os.path.dirname(exe), "python.exe")
-        if os.path.exists(console):
-            return console
-    return exe
-
-
-# ---------------------------------------------------------------- window
-
-def main() -> int:
-    try:
-        app = App()
-    except Exception as e:  # ImportError or TclError: no tkinter / no display
-        print(f"error: cannot open the GUI ({e}). The command line still works: bustap --help",
-              file=sys.stderr)
-        return 1
-    app.mainloop()
-    return 0
-
-
-def _app_class():
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-
-    from . import __version__
-
-    class _App(tk.Tk):
-        POLL_MS = 50
-        MAX_LOG_LINES = 5000
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.title(f"BusTap {__version__}")
-            self.geometry("1040x700")
-            self.minsize(820, 540)
-            self.vars: Dict[str, Dict[str, tk.Variable]] = {}
-            self.frames: Dict[str, ttk.Frame] = {}
-            self.runner: Optional[Runner] = None
-            self.page: Page = PAGES[0]
-            self.preview = tk.StringVar()
-            self.status = tk.StringVar(value="ready")
-            self.marker = tk.StringVar()
-            self._build()
-            self.select(PAGES[0].key)
-            self.protocol("WM_DELETE_WINDOW", self._on_close)
-            self.after(self.POLL_MS, self._poll)
-
-        # ------------------------------------------------------ layout
-        def _build(self) -> None:
-            self.columnconfigure(1, weight=1)
-            self.rowconfigure(0, weight=1)
-
-            nav = ttk.Frame(self, padding=(8, 8, 0, 8))
-            nav.grid(row=0, column=0, sticky="ns")
-            self.tree = ttk.Treeview(nav, show="tree", selectmode="browse", height=22)
-            self.tree.column("#0", width=190)
-            self.tree.pack(fill="y", expand=True)
-            for p in PAGES:
-                if not self.tree.exists("g:" + p.group):
-                    self.tree.insert("", "end", "g:" + p.group, text=p.group, open=True)
-                self.tree.insert("g:" + p.group, "end", p.key, text=p.title)
-            self.tree.bind("<<TreeviewSelect>>", self._on_tree)
-
-            right = ttk.Frame(self, padding=8)
-            right.grid(row=0, column=1, sticky="nsew")
-            right.columnconfigure(0, weight=1)
-            right.rowconfigure(3, weight=1)
-
-            self.holder = ttk.Frame(right)
-            self.holder.grid(row=0, column=0, sticky="ew")
-            self.holder.columnconfigure(0, weight=1)
-            for p in PAGES:
-                self.frames[p.key] = self._build_form(self.holder, p)
-
-            cmd = ttk.Frame(right)
-            cmd.grid(row=1, column=0, sticky="ew", pady=(8, 4))
-            cmd.columnconfigure(0, weight=1)
-            ttk.Entry(cmd, textvariable=self.preview, state="readonly",
-                      font="TkFixedFont").grid(row=0, column=0, sticky="ew")
-            self.run_btn = ttk.Button(cmd, text="Run", command=self.run)
-            self.run_btn.grid(row=0, column=1, padx=(6, 0))
-            self.stop_btn = ttk.Button(cmd, text="Stop", command=self.stop, state="disabled")
-            self.stop_btn.grid(row=0, column=2, padx=(6, 0))
-
-            mk = ttk.Frame(right)
-            mk.grid(row=2, column=0, sticky="ew", pady=(0, 4))
-            mk.columnconfigure(1, weight=1)
-            ttk.Label(mk, text="Marker").grid(row=0, column=0, padx=(0, 6))
-            self.marker_entry = ttk.Entry(mk, textvariable=self.marker, state="disabled")
-            self.marker_entry.grid(row=0, column=1, sticky="ew")
-            self.marker_entry.bind("<Return>", lambda _e: self.drop_marker())
-            self.marker_btn = ttk.Button(mk, text="Drop marker", command=self.drop_marker,
-                                         state="disabled")
-            self.marker_btn.grid(row=0, column=2, padx=(6, 0))
-            ttk.Button(mk, text="Clear log", command=self.clear_log).grid(row=0, column=3, padx=(6, 0))
-
-            logf = ttk.Frame(right)
-            logf.grid(row=3, column=0, sticky="nsew")
-            logf.columnconfigure(0, weight=1)
-            logf.rowconfigure(0, weight=1)
-            self.log = tk.Text(logf, wrap="none", state="disabled", font="TkFixedFont", height=12)
-            self.log.grid(row=0, column=0, sticky="nsew")
-            sb = ttk.Scrollbar(logf, command=self.log.yview)
-            sb.grid(row=0, column=1, sticky="ns")
-            hb = ttk.Scrollbar(logf, orient="horizontal", command=self.log.xview)
-            hb.grid(row=1, column=0, sticky="ew")
-            self.log.configure(yscrollcommand=sb.set, xscrollcommand=hb.set)
-            self.log.tag_configure("cmd", foreground="#1a5fb4")
-            self.log.tag_configure("err", foreground="#c01c28")
-
-            ttk.Label(self, textvariable=self.status, relief="sunken", anchor="w",
-                      padding=(6, 2)).grid(row=1, column=0, columnspan=2, sticky="ew")
-
-        def _build_form(self, parent: ttk.Frame, page: Page) -> ttk.Frame:
-            frame = ttk.LabelFrame(parent, text=f"{page.group} · {page.title}", padding=8)
-            frame.columnconfigure(1, weight=1)
-            ttk.Label(frame, text=page.about, wraplength=640, justify="left").grid(
-                row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
-            self.vars[page.key] = {}
-            for row, f in enumerate(page.fields, start=1):
-                var: tk.Variable
-                if f.kind == BOOL:
-                    var = tk.BooleanVar(value=bool(f.default))
-                    ttk.Checkbutton(frame, text=f.label, variable=var).grid(
-                        row=row, column=1, sticky="w", pady=1)
+            for _ in range(500):
+                box, item = self.q.get_nowait()
+                if box is None:
+                    item()
                 else:
-                    var = tk.StringVar(value=str(f.default))
-                    ttk.Label(frame, text=f.label + (" *" if f.required else "")).grid(
-                        row=row, column=0, sticky="w", padx=(0, 8), pady=1)
-                    if f.kind == CHOICE:
-                        w = ttk.Combobox(frame, textvariable=var, values=f.choices,
-                                         state="readonly", width=18)
-                        w.grid(row=row, column=1, sticky="w", pady=1)
-                    else:
-                        ttk.Entry(frame, textvariable=var).grid(row=row, column=1, sticky="ew", pady=1)
-                    if f.kind in (FILE, DIR, SAVE):
-                        ttk.Button(frame, text="Browse…", width=9,
-                                   command=lambda f=f, v=var: self._browse(f, v)).grid(
-                            row=row, column=2, padx=(6, 0))
-                hint = f.hint + (f"  (separate several with {MULTI_SEP})" if f.multi else "")
-                if hint:
-                    ttk.Label(frame, text=hint, foreground="#666666").grid(
-                        row=row, column=3, sticky="w", padx=(8, 0))
-                var.trace_add("write", lambda *_: self._refresh_preview())
-                self.vars[page.key][f.dest] = var
-            return frame
+                    box.append(item)
+        except queue.Empty:
+            pass
+        self.after(100, self._drain)
 
-        def _browse(self, f: Field, var: "tk.Variable") -> None:
-            if f.kind == DIR:
-                path = filedialog.askdirectory(parent=self, title=f.label)
-            elif f.kind == SAVE:
-                path = filedialog.asksaveasfilename(parent=self, title=f.label)
+    def bg(self, box: LogBox, fn: Callable, done: Optional[Callable] = None, label: str = "") -> None:
+        """Run fn in a thread; its errors go to the log box instead of killing the GUI."""
+        log = self.logger(box)
+        if label:
+            self.status.set(f"{label}…")
+
+        def run():
+            result = None
+            try:
+                result = fn(log)
+            except SystemExit as e:
+                log(str(e) or "stopped")
+            except Exception as e:  # noqa: BLE001
+                log(f"error: {type(e).__name__}: {e}")
+            finally:
+                if label:
+                    self.ui(lambda: self.status.set(f"{label}: done"))
+                if done:
+                    self.ui(lambda: done(result))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_close(self) -> None:
+        if self.capture_session and not messagebox.askyesno("BusTap", "A capture is running. Stop it and quit?"):
+            return
+        if self.capture_session:
+            self.capture_session.stop()
+        if self.sim:
+            self.sim.stop()
+        self.destroy()
+
+    def com_ports(self) -> List[str]:
+        return [p["device"] for p in tools.list_com_ports()]
+
+    # ------------------------------------------------------------ Setup
+    def _tab_setup(self, f: ttk.Frame) -> None:
+        cols = ("item", "purpose", "status", "detail")
+        tv = ttk.Treeview(f, columns=cols, show="headings", height=13)
+        for c, w in zip(cols, (140, 170, 80, 560)):
+            tv.heading(c, text=c.capitalize())
+            tv.column(c, width=w, anchor="w")
+        tv.tag_configure("miss", foreground="#b00020")
+        tv.tag_configure("opt", foreground="#777777")
+        tv.pack(fill="x", **PAD)
+        self.setup_tv = tv
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Re-check", command=self.refresh_setup).pack(side="left", **PAD)
+        ttk.Button(bar, text="Start Npcap/USBPcap services", command=self._start_services).pack(side="left", **PAD)
+        ttk.Button(bar, text="List interfaces, COM ports, VMs", command=self._list_all).pack(side="left", **PAD)
+        self.setup_log = LogBox(f)
+        self.setup_log.pack(fill="both", expand=True, **PAD)
+
+    def refresh_setup(self) -> None:
+        def work(log):
+            rows = []
+            for name, (purpose, required, _) in tools.TOOLS.items():
+                p = tools.find(name)
+                rows.append((name, purpose, "OK" if p else ("MISSING" if required else "—"),
+                             p or "not found", bool(p) or not required, bool(p)))
+            for svc, purpose in tools.SERVICES.items():
+                st = tools.service_state(svc)
+                rows.append((f"service:{svc}", purpose, "OK" if st == "running" else "—", st,
+                             st == "running" or svc != "npcap", st == "running"))
+            try:
+                import serial
+                rows.append(("pyserial", "serial I/O", "OK", serial.__version__, True, True))
+            except ImportError:
+                rows.append(("pyserial", "serial I/O", "MISSING", "pip install pyserial", False, False))
+            adm = tools.is_admin()
+            rows.append(("admin", "connect, USB capture", "OK" if adm else "—",
+                         "elevated" if adm else "not elevated (some Connect actions need it)", True, adm))
+            return rows
+
+        def done(rows):
+            if not rows:
+                return
+            self.setup_tv.delete(*self.setup_tv.get_children())
+            for name, purpose, st, detail, fine, present in rows:
+                tag = () if present else (("opt",) if fine else ("miss",))
+                self.setup_tv.insert("", "end", values=(name, purpose, st, detail), tags=tag)
+            missing = [r[0] for r in rows if not r[4]]
+            self.status.set("missing required: " + ", ".join(missing) if missing else "all required tools found")
+        self.bg(self.setup_log, work, done)
+
+    def _start_services(self) -> None:
+        def work(log):
+            for svc in tools.SERVICES:
+                log(f"{svc}: {tools.service_start(svc)}")
+        self.bg(self.setup_log, work, lambda _: self.refresh_setup())
+
+    def _list_all(self) -> None:
+        def work(log):
+            for idx, label, kind in self.load_interfaces():
+                log(f"[{kind}] {idx}. {label}")
+            for p in tools.list_com_ports():
+                log(f"[com] {p['device']}  {p['description']}")
+            if tools.find("setupc"):
+                from .connect import com0com_list
+                log(com0com_list())
+            if tools.find("VBoxManage"):
+                from .connect import vbox_list
+                log(vbox_list())
+        self.setup_log.clear()
+        self.bg(self.setup_log, work)
+
+    def load_interfaces(self) -> List[tuple]:
+        """[(capture name, label, 'eth'|'usb')] from tshark -D (lists extcap) or dumpcap -D."""
+        exe = tools.find("tshark") or tools.find("dumpcap")
+        if not exe:
+            return []
+        out = tools.run([exe, "-D"], check=False).stdout
+        res = []
+        for line in out.splitlines():
+            m = re.match(r"\s*\d+\.\s+(\S+)(?:\s+\((.*)\))?", line)
+            if not m:
+                continue
+            name, desc = m.group(1), m.group(2) or ""
+            kind = "usb" if "usbpcap" in name.lower() else "eth"
+            res.append((name, f"{desc or name}   [{name}]", kind))
+        return res
+
+    # ------------------------------------------------------------ Capture
+    def _tab_capture(self, f: ttk.Frame) -> None:
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        self.cap_name = tk.StringVar(value="session")
+        labeled(top, "Session name", self.cap_name, 20)
+        browse_row(top, "Save under", self.sessions_root, 1, mode="dir")
+
+        mid = ttk.Frame(f)
+        mid.pack(fill="both", expand=False)
+        lf = ttk.LabelFrame(mid, text="Ethernet / USB interfaces (Ctrl+click to pick several)")
+        lf.pack(side="left", fill="both", expand=True, **PAD)
+        self.iface_list = tk.Listbox(lf, selectmode="extended", height=7, exportselection=False)
+        self.iface_list.pack(fill="both", expand=True, **PAD)
+        ttk.Button(lf, text="Refresh interfaces", command=self._refresh_ifaces).pack(anchor="w", **PAD)
+
+        sf = ttk.LabelFrame(mid, text="Serial taps (app port = com0com end the app does NOT open)")
+        sf.pack(side="left", fill="both", expand=True, **PAD)
+        self.ser_tv = ttk.Treeview(sf, columns=("app", "dev", "baud"), show="headings", height=4)
+        for c, t in (("app", "App-side port"), ("dev", "Device port"), ("baud", "Baud")):
+            self.ser_tv.heading(c, text=t)
+            self.ser_tv.column(c, width=110)
+        self.ser_tv.grid(row=0, column=0, columnspan=6, sticky="nsew", **PAD)
+        self.ser_app, self.ser_dev, self.ser_baud = tk.StringVar(), tk.StringVar(), tk.StringVar(value="115200")
+        self.ser_app_cb = labeled(sf, "App", self.ser_app, 9, row=1, col=0, values=[])
+        self.ser_dev_cb = labeled(sf, "Device", self.ser_dev, 9, row=1, col=2, values=[])
+        labeled(sf, "Baud", self.ser_baud, 8, row=1, col=4,
+                values=["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"])
+        bf = ttk.Frame(sf)
+        bf.grid(row=2, column=0, columnspan=6, sticky="w")
+        ttk.Button(bf, text="Add", command=self._add_serial).pack(side="left", **PAD)
+        ttk.Button(bf, text="Remove", command=lambda: [self.ser_tv.delete(i) for i in self.ser_tv.selection()]).pack(side="left", **PAD)
+        ttk.Button(bf, text="Refresh COM ports", command=self._refresh_com).pack(side="left", **PAD)
+
+        opt = ttk.LabelFrame(f, text="Options")
+        opt.pack(fill="x", **PAD)
+        self.cap_backend, self.cap_hubmon = tk.StringVar(value="bridge"), tk.StringVar()
+        self.cap_gap, self.cap_rsec, self.cap_rmb = tk.StringVar(), tk.StringVar(value="0"), tk.StringVar(value="0")
+        labeled(opt, "Serial backend", self.cap_backend, 9, values=["bridge", "hub4com"])
+        labeled(opt, "hub4com monitors", self.cap_hubmon, 22, col=2)
+        labeled(opt, "Frame gap ms (blank=auto)", self.cap_gap, 6, col=4)
+        labeled(opt, "New file every s", self.cap_rsec, 6, row=1)
+        labeled(opt, "…or every MB", self.cap_rmb, 6, row=1, col=2)
+        self.cap_echo = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Show serial frames live", variable=self.cap_echo).grid(row=1, column=4, columnspan=2, sticky="w", **PAD)
+
+        run = ttk.Frame(f)
+        run.pack(fill="x", **PAD)
+        self.cap_start = ttk.Button(run, text="● Start capture", command=self._start_capture)
+        self.cap_start.pack(side="left", **PAD)
+        self.cap_stop = ttk.Button(run, text="■ Stop", command=self._stop_capture, state="disabled")
+        self.cap_stop.pack(side="left", **PAD)
+        self.marker = tk.StringVar()
+        ttk.Label(run, text="Marker").pack(side="left", padx=(24, 4))
+        me = ttk.Entry(run, textvariable=self.marker, width=28)
+        me.pack(side="left")
+        me.bind("<Return>", lambda _e: self._add_marker())
+        self.cap_mark_btn = ttk.Button(run, text="Add marker", command=self._add_marker, state="disabled")
+        self.cap_mark_btn.pack(side="left", **PAD)
+        self.cap_info = tk.StringVar(value="idle")
+        ttk.Label(run, textvariable=self.cap_info).pack(side="right", **PAD)
+        self.cap_log = LogBox(f)
+        self.cap_log.pack(fill="both", expand=True, **PAD)
+
+    def _refresh_ifaces(self) -> None:
+        def done(items):
+            self._ifaces = items or []
+            self.iface_list.delete(0, "end")
+            for name, label, kind in self._ifaces:
+                self.iface_list.insert("end", f"[{kind.upper()}] {label}")
+            if not self._ifaces:
+                self.cap_log.append("no interfaces: is Wireshark (dumpcap/tshark) installed? See Setup.")
+        self.bg(self.cap_log, lambda log: self.load_interfaces(), done)
+
+    def _refresh_com(self) -> None:
+        ports = self.com_ports()
+        for cb in (self.ser_app_cb, self.ser_dev_cb):
+            cb.configure(values=ports)
+        self.cap_log.append(f"COM ports: {', '.join(ports) or '(none)'}")
+
+    def _add_serial(self) -> None:
+        a, d, b = self.ser_app.get().strip(), self.ser_dev.get().strip(), self.ser_baud.get().strip()
+        if not (a and d and b.isdigit()):
+            messagebox.showwarning("BusTap", "Give the app-side port, the device port and a numeric baud.")
+            return
+        self.ser_tv.insert("", "end", values=(a, d, b))
+
+    def _start_capture(self) -> None:
+        from .session import SerialSpec, Session
+        eth = [self._ifaces[i] for i in self.iface_list.curselection()]
+        serials = [self.ser_tv.item(i, "values") for i in self.ser_tv.get_children()]
+        if not eth and not serials:
+            messagebox.showwarning("BusTap", "Pick at least one interface or add a serial tap.")
+            return
+        try:
+            rsec, rmb = int(self.cap_rsec.get() or 0), int(self.cap_rmb.get() or 0)
+            gap = float(self.cap_gap.get()) if self.cap_gap.get().strip() else None
+        except ValueError:
+            messagebox.showwarning("BusTap", "Rotation and gap must be numbers.")
+            return
+        log = self.logger(self.cap_log)
+        s = Session(self.sessions_root.get(), self.cap_name.get() or "session", log=log)
+        s.start()
+        try:
+            for name, _label, kind in eth:
+                s.add_dumpcap(name, kind, rsec, rmb)
+            for app, dev, baud in serials:
+                spec = SerialSpec(f"{app}:{dev}@{baud}")
+                if self.cap_backend.get() == "hub4com":
+                    s.add_serial_hub4com(spec, self.cap_hubmon.get(), gap, rsec, rmb, self.cap_echo.get())
+                else:
+                    s.add_serial_bridge(spec, gap, rsec, rmb, self.cap_echo.get())
+            s.save()
+        except BaseException as e:  # noqa: BLE001
+            s.stop()
+            messagebox.showerror("BusTap", f"Could not start capture:\n{e}")
+            return
+        self.capture_session = s
+        log(f"capturing -> {s.dir}")
+        self.cap_start.configure(state="disabled")
+        self.cap_stop.configure(state="normal")
+        self.cap_mark_btn.configure(state="normal")
+        self.status.set("capturing")
+        self._tick_capture()
+
+    def _tick_capture(self) -> None:
+        s = self.capture_session
+        if not s:
+            return
+        dead = [p for p in s.procs if p.poll() is not None]
+        if dead:
+            err = dead[0].stderr.read().decode(errors="replace") if dead[0].stderr else ""
+            self.cap_log.append(f"error: a capture process exited: {err.strip()[:500]}")
+            self._stop_capture()
+            return
+        el = int(time.time() - s.meta["started"])
+        frames = sum(w._w.packets if w._w else 0 for w in s.writers)
+        self.cap_info.set(f"{el // 60:02d}:{el % 60:02d}  ·  serial frames in current file: {frames}")
+        self.after(500, self._tick_capture)
+
+    def _stop_capture(self) -> None:
+        s, self.capture_session = self.capture_session, None
+        if not s:
+            return
+        s.stop()
+        self.cap_log.append(f"stopped. files: {', '.join(s.meta['files']) or '(none)'}")
+        self.cap_start.configure(state="normal")
+        self.cap_stop.configure(state="disabled")
+        self.cap_mark_btn.configure(state="disabled")
+        self.cap_info.set("idle")
+        self.status.set(f"saved {s.dir}")
+        self.refresh_sessions()
+
+    def _add_marker(self) -> None:
+        if not self.capture_session:
+            return
+        label = self.marker.get().strip() or time.strftime("mark %H:%M:%S")
+        self.capture_session.mark(label)
+        self.cap_log.append(f"marker '{label}'")
+        self.marker.set("")
+
+    # ------------------------------------------------------------ Sessions
+    def _tab_sessions(self, f: ttk.Frame) -> None:
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        browse_row(top, "Sessions folder", self.sessions_root, 0, mode="dir")
+        ttk.Button(top, text="Refresh", command=self.refresh_sessions).grid(row=0, column=5, **PAD)
+
+        pan = ttk.PanedWindow(f, orient="horizontal")
+        pan.pack(fill="both", expand=True, **PAD)
+        left = ttk.Frame(pan)
+        cols = ("name", "started", "files", "markers")
+        self.sess_tv = ttk.Treeview(left, columns=cols, show="headings", height=10)
+        for c, w in zip(cols, (220, 160, 50, 60)):
+            self.sess_tv.heading(c, text=c.capitalize())
+            self.sess_tv.column(c, width=w)
+        self.sess_tv.pack(fill="both", expand=True)
+        self.sess_tv.bind("<<TreeviewSelect>>", lambda _e: self._show_session())
+        pan.add(left, weight=1)
+
+        right = ttk.Frame(pan)
+        ttk.Label(right, text="Files (double-click opens in Wireshark)").pack(anchor="w")
+        self.sess_files = tk.Listbox(right, height=6, exportselection=False)
+        self.sess_files.pack(fill="both", expand=True)
+        self.sess_files.bind("<Double-Button-1>", lambda _e: self._open_wireshark())
+        ttk.Label(right, text="Markers").pack(anchor="w")
+        self.sess_marks = tk.Listbox(right, height=5, exportselection=False)
+        self.sess_marks.pack(fill="both", expand=True)
+        pan.add(right, weight=1)
+
+        act = ttk.LabelFrame(f, text="Partition and export the selected session")
+        act.pack(fill="x", **PAD)
+        self.split_sec = tk.StringVar(value="60")
+        labeled(act, "Split every s", self.split_sec, 6)
+        ttk.Button(act, text="Split", command=self._split).grid(row=0, column=2, **PAD)
+        self.slice_from, self.slice_to = tk.StringVar(), tk.StringVar()
+        self.slice_from_cb = labeled(act, "Slice from", self.slice_from, 16, col=3, values=[])
+        self.slice_to_cb = labeled(act, "to", self.slice_to, 16, col=5, values=[])
+        ttk.Button(act, text="Slice", command=self._slice).grid(row=0, column=7, **PAD)
+        ttk.Label(act, text="marker · +sec · ISO; blank = start/end").grid(row=0, column=8, sticky="w")
+
+        self.exp_csv, self.exp_json, self.exp_hex = tk.BooleanVar(value=True), tk.BooleanVar(), tk.BooleanVar(value=True)
+        self.exp_decode, self.exp_merge = tk.BooleanVar(), tk.BooleanVar()
+        ef = ttk.Frame(act)
+        ef.grid(row=1, column=0, columnspan=9, sticky="w")
+        ttk.Label(ef, text="Export:").pack(side="left", **PAD)
+        for t, v in (("CSV", self.exp_csv), ("JSON", self.exp_json), ("Hex dump", self.exp_hex),
+                     ("Decode with tshark", self.exp_decode), ("Merged timeline (mergecap)", self.exp_merge)):
+            ttk.Checkbutton(ef, text=t, variable=v).pack(side="left", **PAD)
+        ttk.Button(ef, text="Export", command=self._export).pack(side="left", **PAD)
+        ttk.Button(ef, text="Open folder", command=lambda: self._sel_session() and open_path(self._sel_session())).pack(side="left", **PAD)
+        self.sess_log = LogBox(f, )
+        self.sess_log.configure(height=7)
+        self.sess_log.pack(fill="both", expand=True, **PAD)
+        self.after(300, self.refresh_sessions)
+
+    def refresh_sessions(self) -> None:
+        from .session import list_captures, read_markers
+        root = self.sessions_root.get()
+        self.sess_tv.delete(*self.sess_tv.get_children())
+        if not os.path.isdir(root):
+            return
+        for d in sorted(os.listdir(root), reverse=True):
+            p = os.path.join(root, d)
+            meta = os.path.join(p, "session.json")
+            if not os.path.isfile(meta):
+                continue
+            try:
+                m = json.load(open(meta))
+            except (OSError, ValueError):
+                continue
+            self.sess_tv.insert("", "end", iid=p, values=(d, m.get("started_iso", "")[:19].replace("T", " "),
+                                                         len(list_captures(p)), len(read_markers(p))))
+
+    def _sel_session(self) -> Optional[str]:
+        sel = self.sess_tv.selection()
+        return sel[0] if sel else None
+
+    def _show_session(self) -> None:
+        from .session import list_captures, read_markers
+        d = self._sel_session()
+        if not d:
+            return
+        self.sess_files.delete(0, "end")
+        for fn in list_captures(d):
+            size = os.path.getsize(os.path.join(d, fn))
+            self.sess_files.insert("end", f"{fn}   ({size / 1024:.0f} KB)")
+        self.sess_marks.delete(0, "end")
+        labels = []
+        for m in read_markers(d):
+            self.sess_marks.insert("end", f"{m.get('iso', '')[11:23]}  {m['label']}")
+            labels.append(m["label"])
+        for cb in (self.slice_from_cb, self.slice_to_cb):
+            cb.configure(values=labels)
+
+    def _need_session(self) -> Optional[str]:
+        d = self._sel_session()
+        if not d:
+            messagebox.showinfo("BusTap", "Select a session first.")
+        return d
+
+    def _split(self) -> None:
+        from .session import split_session
+        d = self._need_session()
+        if d:
+            sec = float(self.split_sec.get() or 60)
+            self.bg(self.sess_log, lambda log: [log(p) for p in split_session(d, sec)] and None,
+                    label="split")
+
+    def _slice(self) -> None:
+        from .session import slice_session
+        d = self._need_session()
+        if d:
+            a, b = self.slice_from.get().strip() or None, self.slice_to.get().strip() or None
+            self.bg(self.sess_log, lambda log: log(f"slice -> {slice_session(d, a, b)}"), label="slice")
+
+    def _export(self) -> None:
+        from .export import export_file, merge
+        from .session import list_captures
+        d = self._need_session()
+        if not d:
+            return
+        fmts = [n for n, v in (("csv", self.exp_csv), ("json", self.exp_json), ("hex", self.exp_hex)) if v.get()]
+        decode, do_merge = self.exp_decode.get(), self.exp_merge.get()
+
+        def work(log):
+            files = [os.path.join(d, f) for f in list_captures(d)]
+            out = os.path.join(d, "exports")
+            for fmt in fmts:
+                for f in files:
+                    log(export_file(f, fmt, out, decode and fmt != "hex"))
+            if do_merge:
+                log(merge(files, os.path.join(out, "merged.pcapng")))
+            log(f"exports in {out}")
+        self.bg(self.sess_log, work, label="export")
+
+    def _open_wireshark(self) -> None:
+        d, sel = self._sel_session(), self.sess_files.curselection()
+        if not (d and sel):
+            return
+        fn = self.sess_files.get(sel[0]).split("   (")[0]
+        path = os.path.join(d, fn)
+        ws = tools.find("Wireshark")
+        if ws:
+            subprocess.Popen([ws, path])
+        else:
+            open_path(path)
+
+    # ------------------------------------------------------------ Replay
+    def _tab_replay(self, f: ttk.Frame) -> None:
+        g = ttk.Frame(f)
+        g.pack(fill="x")
+        self.rp_file = tk.StringVar()
+        browse_row(g, "Capture file", self.rp_file, 0)
+        self.rp_mode = tk.StringVar(value="serial")
+        mf = ttk.Frame(g)
+        mf.grid(row=1, column=0, columnspan=5, sticky="w")
+        ttk.Radiobutton(mf, text="Serial frames → COM port", value="serial", variable=self.rp_mode).pack(side="left", **PAD)
+        ttk.Radiobutton(mf, text="TCP payloads → host:port", value="tcp", variable=self.rp_mode).pack(side="left", **PAD)
+
+        sf = ttk.LabelFrame(f, text="Serial")
+        sf.pack(fill="x", **PAD)
+        self.rp_port, self.rp_baud, self.rp_dir, self.rp_iface = (tk.StringVar(), tk.StringVar(value="115200"),
+                                                                   tk.StringVar(value="tx"), tk.StringVar())
+        self.rp_port_cb = labeled(sf, "Port", self.rp_port, 10, values=[])
+        labeled(sf, "Baud", self.rp_baud, 8, col=2)
+        labeled(sf, "Send", self.rp_dir, 5, col=4, values=["tx", "rx"])
+        ttk.Label(sf, text="tx = act as the app · rx = act as the device").grid(row=0, column=6, sticky="w")
+        labeled(sf, "Only port name", self.rp_iface, 10, row=1)
+        ttk.Button(sf, text="Refresh ports", command=lambda: self.rp_port_cb.configure(values=self.com_ports())).grid(row=1, column=2, **PAD)
+
+        tf = ttk.LabelFrame(f, text="TCP")
+        tf.pack(fill="x", **PAD)
+        self.rp_sport, self.rp_sip, self.rp_to = tk.StringVar(value="502"), tk.StringVar(), tk.StringVar(value="127.0.0.1:502")
+        labeled(tf, "Server port in capture", self.rp_sport, 7)
+        labeled(tf, "Server IP (optional)", self.rp_sip, 14, col=2)
+        labeled(tf, "Send to host:port", self.rp_to, 20, col=4)
+
+        rf = ttk.Frame(f)
+        rf.pack(fill="x", **PAD)
+        self.rp_speed, self.rp_timeout = tk.StringVar(value="1.0"), tk.StringVar(value="1.0")
+        labeled(rf, "Speed ×", self.rp_speed, 5)
+        labeled(rf, "Reply timeout s", self.rp_timeout, 5, col=2)
+        ttk.Button(rf, text="▶ Replay", command=self._replay).grid(row=0, column=4, **PAD)
+        self.rp_result = tk.StringVar()
+        ttk.Label(rf, textvariable=self.rp_result, font=("Segoe UI", 10, "bold")).grid(row=0, column=5, **PAD)
+        self.rp_log = LogBox(f)
+        self.rp_log.pack(fill="both", expand=True, **PAD)
+
+    def _replay(self) -> None:
+        from . import replay
+        path = self.rp_file.get()
+        if not os.path.isfile(path):
+            messagebox.showwarning("BusTap", "Pick a capture file.")
+            return
+        try:
+            speed, tmo = float(self.rp_speed.get()), float(self.rp_timeout.get())
+            mode = self.rp_mode.get()
+            if mode == "serial":
+                port, baud = self.rp_port.get().strip(), int(self.rp_baud.get())
+                if not port:
+                    raise ValueError("give a port")
+                d, iface = self.rp_dir.get(), self.rp_iface.get().strip() or None
+                fn = lambda log: replay.replay_serial(path, port, baud, d, speed, iface, tmo, log)
             else:
-                path = filedialog.askopenfilename(parent=self, title=f.label)
-            if path:
-                var.set(os.path.normpath(path))
+                sport, sip, to = int(self.rp_sport.get()), self.rp_sip.get().strip() or None, self.rp_to.get().strip()
+                fn = lambda log: replay.replay_tcp(path, sport, to, speed, sip, tmo, log)
+        except ValueError as e:
+            messagebox.showwarning("BusTap", f"Check the replay settings: {e}")
+            return
+        self.rp_log.clear()
+        self.rp_result.set("running…")
 
-        # ------------------------------------------------------ page state
-        def _on_tree(self, _event=None) -> None:
-            sel = self.tree.selection()
-            if sel and sel[0] in PAGE_BY_KEY and sel[0] != self.page.key:
-                self.select(sel[0])
+        def done(st):
+            if st:
+                self.rp_result.set(f"{st['match']} match · {st['mismatch']} diff · {st['steps']} steps")
+            else:
+                self.rp_result.set("failed — see log")
+        self.bg(self.rp_log, fn, done, label="replay")
 
-        def select(self, key: str) -> None:
-            self.page = PAGE_BY_KEY[key]
-            for k, fr in self.frames.items():
-                if k == key:
-                    fr.grid(row=0, column=0, sticky="ew")
-                else:
-                    fr.grid_forget()
-            if self.tree.selection() != (key,):
-                self.tree.selection_set(key)
-            self._refresh_preview()
+    # ------------------------------------------------------------ Simulate
+    def _tab_simulate(self, f: ttk.Frame) -> None:
+        src = ttk.LabelFrame(f, text="What the device answers")
+        src.pack(fill="x", **PAD)
+        self.sm_src = tk.StringVar(value="learn")
+        self.sm_learn, self.sm_rules, self.sm_handler = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.sm_lport, self.sm_liface = tk.StringVar(), tk.StringVar()
+        ttk.Radiobutton(src, text="Learn from capture", value="learn", variable=self.sm_src).grid(row=0, column=0, sticky="w", **PAD)
+        ttk.Entry(src, textvariable=self.sm_learn, width=50).grid(row=0, column=1, columnspan=3, sticky="we", **PAD)
+        ttk.Button(src, text="Browse…", command=lambda: self._pick(self.sm_learn)).grid(row=0, column=4, **PAD)
+        ttk.Label(src, text="TCP server port (blank = serial)").grid(row=1, column=1, sticky="e")
+        ttk.Entry(src, textvariable=self.sm_lport, width=7).grid(row=1, column=2, sticky="w", **PAD)
+        ttk.Radiobutton(src, text="Rules file (JSON)", value="rules", variable=self.sm_src).grid(row=2, column=0, sticky="w", **PAD)
+        ttk.Entry(src, textvariable=self.sm_rules, width=50).grid(row=2, column=1, columnspan=3, sticky="we", **PAD)
+        ttk.Button(src, text="Browse…", command=lambda: self._pick(self.sm_rules, (("Rules", "*.json"),))).grid(row=2, column=4, **PAD)
+        ttk.Radiobutton(src, text="Handler only", value="none", variable=self.sm_src).grid(row=3, column=0, sticky="w", **PAD)
+        ttk.Label(src, text="Python handler (optional, tried first)").grid(row=4, column=0, sticky="w", **PAD)
+        ttk.Entry(src, textvariable=self.sm_handler, width=50).grid(row=4, column=1, columnspan=3, sticky="we", **PAD)
+        ttk.Button(src, text="Browse…", command=lambda: self._pick(self.sm_handler, (("Python", "*.py"),))).grid(row=4, column=4, **PAD)
+        ttk.Button(src, text="Save learned rules as…", command=self._save_rules).grid(row=0, column=5, **PAD)
 
-        def values(self, key: Optional[str] = None) -> Dict[str, Value]:
-            return {d: v.get() for d, v in self.vars[key or self.page.key].items()}
+        tr = ttk.LabelFrame(f, text="Where it answers")
+        tr.pack(fill="x", **PAD)
+        self.sm_tr = tk.StringVar(value="serial")
+        self.sm_port, self.sm_baud = tk.StringVar(), tk.StringVar(value="115200")
+        self.sm_listen, self.sm_connect = tk.StringVar(value="0.0.0.0:502"), tk.StringVar(value="127.0.0.1:5555")
+        ttk.Radiobutton(tr, text="COM port", value="serial", variable=self.sm_tr).grid(row=0, column=0, sticky="w", **PAD)
+        self.sm_port_cb = ttk.Combobox(tr, textvariable=self.sm_port, width=10, postcommand=lambda: self.sm_port_cb.configure(values=self.com_ports()))
+        self.sm_port_cb.grid(row=0, column=1, **PAD)
+        ttk.Label(tr, text="Baud").grid(row=0, column=2)
+        ttk.Entry(tr, textvariable=self.sm_baud, width=8).grid(row=0, column=3, **PAD)
+        ttk.Radiobutton(tr, text="TCP listen", value="listen", variable=self.sm_tr).grid(row=1, column=0, sticky="w", **PAD)
+        ttk.Entry(tr, textvariable=self.sm_listen, width=20).grid(row=1, column=1, columnspan=2, sticky="w", **PAD)
+        ttk.Radiobutton(tr, text="TCP connect (VirtualBox UART)", value="connect", variable=self.sm_tr).grid(row=2, column=0, sticky="w", **PAD)
+        ttk.Entry(tr, textvariable=self.sm_connect, width=20).grid(row=2, column=1, columnspan=2, sticky="w", **PAD)
+        self.sm_gap, self.sm_record = tk.StringVar(), tk.StringVar()
+        ttk.Label(tr, text="Frame gap ms").grid(row=0, column=4, sticky="e")
+        ttk.Entry(tr, textvariable=self.sm_gap, width=6).grid(row=0, column=5, **PAD)
+        ttk.Label(tr, text="Record to").grid(row=1, column=4, sticky="e")
+        ttk.Entry(tr, textvariable=self.sm_record, width=30).grid(row=1, column=5, columnspan=2, **PAD)
+        ttk.Button(tr, text="…", width=3, command=lambda: self._pick(self.sm_record, save=True)).grid(row=1, column=7)
 
-        def _refresh_preview(self) -> None:
-            try:
-                self.preview.set(command_line(build_argv(self.page, self.values())))
-            except ValueError as e:
-                self.preview.set(f"({e})")
+        rf = ttk.Frame(f)
+        rf.pack(fill="x", **PAD)
+        self.sm_start = ttk.Button(rf, text="▶ Start device", command=self._start_sim)
+        self.sm_start.pack(side="left", **PAD)
+        self.sm_stop = ttk.Button(rf, text="■ Stop", command=self._stop_sim, state="disabled")
+        self.sm_stop.pack(side="left", **PAD)
+        self.sm_stats = tk.StringVar(value="stopped")
+        ttk.Label(rf, textvariable=self.sm_stats).pack(side="left", padx=20)
+        self.sm_log = LogBox(f)
+        self.sm_log.pack(fill="both", expand=True, **PAD)
 
-        # ------------------------------------------------------ run / stop
-        def run(self) -> None:
-            if self.runner and self.runner.running():
-                return
-            try:
-                argv = build_argv(self.page, self.values())
-            except ValueError as e:
-                messagebox.showwarning("BusTap", str(e), parent=self)
-                return
-            if changes_machine(argv) and not messagebox.askokcancel(
-                    "BusTap", "This command changes this PC:\n\n" + command_line(argv)
-                    + "\n\nRun it?", icon="warning", parent=self):
-                return
-            self._append("> " + command_line(argv), "cmd")
-            self.runner = Runner(argv)
-            try:
-                self.runner.start()
-            except OSError as e:
-                self._append(f"cannot start: {e}", "err")
-                self.runner = None
-                return
-            self._set_running(True, self.page.markers)
+    def _pick(self, var: tk.StringVar, filetypes=(("Captures", "*.pcapng *.pcap"), ("All files", "*.*")),
+              save: bool = False) -> None:
+        p = (filedialog.asksaveasfilename(defaultextension=".pcapng", filetypes=filetypes) if save
+             else filedialog.askopenfilename(filetypes=filetypes))
+        if p:
+            var.set(p)
 
-        def stop(self) -> None:
-            if self.runner and self.runner.running():
-                self.status.set("stopping…")
-                self.runner.stop()
+    def _sim_rules(self) -> dict:
+        from . import simulate as sim
+        src = self.sm_src.get()
+        if src == "learn":
+            if not os.path.isfile(self.sm_learn.get()):
+                raise ValueError("pick a capture to learn from")
+            port = int(self.sm_lport.get()) if self.sm_lport.get().strip() else None
+            return sim.learn(self.sm_learn.get(), port)
+        if src == "rules":
+            return sim.load_rules(self.sm_rules.get())
+        return {"rules": []}
 
-        def drop_marker(self) -> None:
-            label = self.marker.get().strip()
-            if label and self.runner and self.runner.send(label):
-                self.marker.set("")
+    def _save_rules(self) -> None:
+        try:
+            rules = self._sim_rules()
+        except (ValueError, OSError) as e:
+            messagebox.showwarning("BusTap", str(e))
+            return
+        p = filedialog.asksaveasfilename(defaultextension=".json", filetypes=(("Rules", "*.json"),))
+        if p:
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(rules, fh, indent=2)
+            self.sm_log.append(f"saved {len(rules['rules'])} rules to {p}")
 
-        def _set_running(self, running: bool, markers: bool = False) -> None:
-            self.run_btn.configure(state="disabled" if running else "normal")
-            self.stop_btn.configure(state="normal" if running else "disabled")
-            state = "normal" if running and markers else "disabled"
-            self.marker_entry.configure(state=state)
-            self.marker_btn.configure(state=state)
-            if running:
-                self.status.set("running: " + self.preview.get())
+    def _start_sim(self) -> None:
+        from . import simulate as sim
+        try:
+            rules = self._sim_rules()
+            dev = sim.Device(rules, self.sm_handler.get().strip() or None)
+            tr = self.sm_tr.get()
+            baud = int(self.sm_baud.get()) if tr == "serial" else None
+            gap = sim.gap_for(baud, float(self.sm_gap.get()) if self.sm_gap.get().strip() else None)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showwarning("BusTap", f"Cannot start the device: {e}")
+            return
+        target = {"serial": self.sm_port.get(), "listen": self.sm_listen.get(), "connect": self.sm_connect.get()}[tr]
+        if not target.strip():
+            messagebox.showwarning("BusTap", "Give a port or address.")
+            return
+        self.sm_log.clear()
+        self.sm_log.append(f"{len(rules.get('rules', []))} rules loaded")
+        self.sim = sim.Simulator(dev, gap, self.sm_record.get().strip() or None, target, log=self.logger(self.sm_log))
+        s = self.sim
 
-        def _poll(self) -> None:
-            r = self.runner
-            if r is not None:
-                lines: List[str] = []
-                code: Optional[int] = None
-                try:
-                    while len(lines) < 500:
-                        kind, payload = r.events.get_nowait()
-                        if kind == "out":
-                            lines.append(str(payload))
-                        else:
-                            code = int(payload)
-                            break
-                except queue.Empty:
-                    pass
-                if lines:
-                    self._append("\n".join(lines))
-                if code is not None:
-                    self._append(f"[exit {code}]", "err" if code else "cmd")
-                    self.status.set(f"finished, exit code {code}")
-                    self.runner = None
-                    self._set_running(False)
-            self.after(self.POLL_MS, self._poll)
+        def work(log):
+            if tr == "serial":
+                s.serve_serial(target, baud)
+            elif tr == "listen":
+                s.serve_tcp_listen(target)
+            else:
+                s.serve_tcp_connect(target)
+        self.bg(self.sm_log, work, lambda _r: self._sim_ended(s))
+        self.sm_start.configure(state="disabled")
+        self.sm_stop.configure(state="normal")
+        self._tick_sim()
 
-        # ------------------------------------------------------ log
-        def _append(self, text: str, tag: str = "") -> None:
-            self.log.configure(state="normal")
-            self.log.insert("end", text + "\n", tag)
-            extra = int(self.log.index("end-1c").split(".")[0]) - self.MAX_LOG_LINES
-            if extra > 0:
-                self.log.delete("1.0", f"{extra + 1}.0")
-            self.log.configure(state="disabled")
-            self.log.see("end")
+    def _tick_sim(self) -> None:
+        if self.sim:
+            st = self.sim.stats
+            self.sm_stats.set(f"running · {st['requests']} requests · {st['replied']} replied · {st['unmatched']} unmatched")
+            self.after(500, self._tick_sim)
 
-        def clear_log(self) -> None:
-            self.log.configure(state="normal")
-            self.log.delete("1.0", "end")
-            self.log.configure(state="disabled")
+    def _stop_sim(self) -> None:
+        if self.sim:
+            self.sim.stop()
 
-        def log_text(self) -> str:
-            return self.log.get("1.0", "end-1c")
+    def _sim_ended(self, s) -> None:
+        if self.sim is s:
+            st = s.stats
+            self.sim = None
+            self.sm_stats.set(f"stopped · {st['requests']} requests · {st['replied']} replied")
+            self.sm_start.configure(state="normal")
+            self.sm_stop.configure(state="disabled")
 
-        def _on_close(self) -> None:
-            if self.runner and self.runner.running():
-                if not messagebox.askokcancel(
-                        "BusTap", "A command is still running. Stop it and quit?", parent=self):
-                    return
-                self.runner.stop(grace=3.0)
-                self.runner.wait(4.0)
-            self.destroy()
+    # ------------------------------------------------------------ Connect
+    def _tab_connect(self, f: ttk.Frame) -> None:
+        from . import connect as c
+        ttk.Label(f, text="These change Windows settings: run BusTap as administrator.",
+                  foreground="#8a5a00").pack(anchor="w", **PAD)
+        cf = ttk.LabelFrame(f, text="com0com virtual COM pair")
+        cf.pack(fill="x", **PAD)
+        self.cc_a, self.cc_b, self.cc_rm = tk.StringVar(value="COM10"), tk.StringVar(value="COM11"), tk.StringVar()
+        labeled(cf, "Port A", self.cc_a, 8)
+        labeled(cf, "Port B", self.cc_b, 8, col=2)
+        ttk.Button(cf, text="Create pair", command=lambda: self.bg(self.cn_log, lambda log: log(
+            c.com0com_pair(self.cc_a.get().strip(), self.cc_b.get().strip())))).grid(row=0, column=4, **PAD)
+        ttk.Button(cf, text="List pairs", command=lambda: self.bg(self.cn_log, lambda log: log(c.com0com_list()))).grid(row=0, column=5, **PAD)
+        labeled(cf, "Remove pair #", self.cc_rm, 4, col=6)
+        ttk.Button(cf, text="Remove", command=lambda: self.bg(self.cn_log, lambda log: log(
+            c.com0com_remove(int(self.cc_rm.get()))))).grid(row=0, column=8, **PAD)
 
-    return _App
+        vf = ttk.LabelFrame(f, text="VirtualBox VM serial port (VM must be powered off)")
+        vf.pack(fill="x", **PAD)
+        self.vm_name, self.vm_uart, self.vm_mode, self.vm_target = (tk.StringVar(), tk.StringVar(value="1"),
+                                                                    tk.StringVar(value="tcpserver"), tk.StringVar(value="5555"))
+        self.vm_cb = labeled(vf, "VM", self.vm_name, 20, values=[])
+        labeled(vf, "UART", self.vm_uart, 3, col=2, values=["1", "2", "3", "4"])
+        labeled(vf, "Mode", self.vm_mode, 10, col=4, values=["tcpserver", "tcpclient", "server", "client", "device", "off"])
+        labeled(vf, "Port / address", self.vm_target, 18, col=6)
+        ttk.Label(vf, text=r"tcpserver: 5555 · tcpclient: host:port · server/client: \\.\pipe\name · device: COM10").grid(row=1, column=0, columnspan=8, sticky="w", **PAD)
+
+        def vms(log):
+            names = re.findall(r'^"(.+?)"', c.vbox_list(), re.M)
+            self.ui(lambda: self.vm_cb.configure(values=names))
+            log(f"VMs: {', '.join(names) or '(none)'}")
+        ttk.Button(vf, text="Find VMs", command=lambda: self.bg(self.cn_log, vms)).grid(row=0, column=8, **PAD)
+        ttk.Button(vf, text="Apply", command=lambda: self.bg(self.cn_log, lambda log: log(
+            c.vbox_uart(self.vm_name.get(), int(self.vm_uart.get()), self.vm_mode.get(), self.vm_target.get()) or "applied"))
+        ).grid(row=0, column=9, **PAD)
+
+        nf = ttk.LabelFrame(f, text="Extra IP on a network card (so a simulator can use the device's address)")
+        nf.pack(fill="x", **PAD)
+        self.ip_nic, self.ip_cidr = tk.StringVar(value="Ethernet 2"), tk.StringVar(value="192.168.0.11/24")
+        labeled(nf, "Network card", self.ip_nic, 18)
+        labeled(nf, "IP/prefix", self.ip_cidr, 18, col=2)
+        ttk.Button(nf, text="Add IP", command=lambda: self.bg(self.cn_log, lambda log: log(
+            c.ip_alias(self.ip_nic.get(), self.ip_cidr.get())))).grid(row=0, column=4, **PAD)
+        ttk.Button(nf, text="Remove IP", command=lambda: self.bg(self.cn_log, lambda log: log(
+            c.ip_alias(self.ip_nic.get(), self.ip_cidr.get(), remove=True)))).grid(row=0, column=5, **PAD)
+        self.cn_log = LogBox(f)
+        self.cn_log.pack(fill="both", expand=True, **PAD)
 
 
-def App():
-    """Create the main window (imports tkinter lazily so the CLI never needs it)."""
-    return _app_class()()
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+def main() -> None:
+    if tools.IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:  # noqa: BLE001
+            pass
+    App().mainloop()
