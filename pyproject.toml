@@ -13,5 +13,8 @@ dependencies = ["pyserial>=3.5"]
 [project.scripts]
 bustap = "bustap.cli:main"
 
+[project.gui-scripts]
+bustap-gui = "bustap.gui:main"
+
 [tool.setuptools]
 packages = ["bustap"]

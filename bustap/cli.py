@@ -1,6 +1,7 @@
 """bustap command line."""
 from __future__ import annotations
 
+import _thread
 import argparse
 import json
 import os
@@ -9,6 +10,44 @@ import threading
 import time
 
 from . import __version__, tools
+
+# Set to "1" by a front end (the GUI) that drives this process through a piped stdin:
+# a line "q" (or EOF) stops the command, any other line is a capture marker.
+CONTROL_ENV = "BUSTAP_CONTROL_STDIN"
+
+
+def stdin_controlled() -> bool:
+    return os.environ.get(CONTROL_ENV) == "1"
+
+
+def _stdin_lines():
+    """Lines from a piped stdin, read with os.read so no buffer lock is held at exit."""
+    fd, buf = sys.stdin.fileno(), b""
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            yield line.decode("utf-8", errors="replace").strip()
+
+
+def _is_quit(line: str) -> bool:
+    return line.lower() in ("q", "quit", "exit")
+
+
+def _stop_on_stdin() -> None:
+    """Front-end control: 'q' or EOF on stdin interrupts the running command."""
+    def loop():
+        for line in _stdin_lines():
+            if _is_quit(line):
+                break
+        _thread.interrupt_main()
+    threading.Thread(target=loop, daemon=True).start()
 
 
 # ---------------------------------------------------------------- doctor / list
@@ -120,16 +159,20 @@ def cmd_capture(a) -> int:
     print("type a label + Enter to drop a marker, 'q' + Enter or Ctrl+C to stop")
     stop = threading.Event()
 
+    controlled = stdin_controlled()
+
     def stdin_loop():
-        for line in sys.stdin:
+        for line in (_stdin_lines() if controlled else sys.stdin):
             line = line.strip()
-            if line.lower() in ("q", "quit", "exit"):
+            if _is_quit(line):
                 stop.set()
                 return
             if line:
                 s.mark(line)
                 print(f"marker '{line}'")
-    if sys.stdin and sys.stdin.isatty():
+        if controlled:          # the front end went away
+            stop.set()
+    if sys.stdin and (controlled or sys.stdin.isatty()):
         threading.Thread(target=stdin_loop, daemon=True).start()
     try:
         end = time.time() + a.duration if a.duration else None
@@ -233,6 +276,11 @@ def cmd_simulate(a) -> int:
         s.stop()
         print(f"stats: {s.stats}")
     return 0
+
+
+def cmd_gui(a) -> int:
+    from .gui import main as gui_main
+    return gui_main()
 
 
 # ---------------------------------------------------------------- parser
@@ -345,9 +393,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--gap-ms", type=float)
     s.add_argument("--record", help="record simulator traffic to this pcapng")
     s.set_defaults(fn=cmd_simulate)
+
+    g = sub.add_parser("gui", help="open the graphical front end")
+    g.set_defaults(fn=cmd_gui)
     return p
 
 
 def main(argv=None) -> None:
     a = build_parser().parse_args(argv)
-    sys.exit(a.fn(a) or 0)
+    if stdin_controlled() and a.cmd not in ("capture", "gui"):
+        _stop_on_stdin()
+    try:
+        code = a.fn(a) or 0
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        code = 130
+    sys.exit(code)

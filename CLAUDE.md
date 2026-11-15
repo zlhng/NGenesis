@@ -33,14 +33,16 @@ Spec: https://claude.ai/artifact/9kVL3yhbnDUmMSaTJGVaqV · Whiteboard: https://c
 | `bustap/simulate.py` | rules, learn-from-capture, Python handler, serial/TCP transports |
 | `bustap/connect.py` | setupc, VBoxManage, netsh wrappers |
 | `bustap/tools.py` | binary discovery, services, admin check |
+| `bustap/gui.py` | tkinter front end: `PAGES` form specs -> `build_argv()` -> `Runner` child `python -m bustap ...`; no logic of its own. A new CLI option needs a matching `Field` (a test checks every page parses) |
 
 ## Dev workflow
-- Run: `run.bat <command>` (Windows) or `PYTHONPATH=. python -m bustap <command>`.
+- Run: `run.bat <command>` (Windows) or `PYTHONPATH=. python -m bustap <command>`. GUI: `gui.bat` or `bustap gui`.
+- The GUI drives the CLI through stdin when `BUSTAP_CONTROL_STDIN=1`: `q`/EOF stops, other lines are capture markers.
 - Test: `python -m unittest discover -s tests -v` — must pass before every commit. Tests use pyserial
   `socket://` URLs and local TCP instead of hardware; add a test the same way for every new feature.
 - Style: Python 3.10+, type hints, small functions, no global state except in handlers.
 - Commit messages: imperative, one topic per commit.
 
 ## Known gaps / next work
-USB replay (not planned), local web UI, run capture as a Windows service, Modbus-aware simulator,
+USB replay (not planned), device pickers in the GUI (interfaces/COM ports from `list`), run capture as a Windows service, Modbus-aware simulator,
 Wireshark extcap for live serial view.

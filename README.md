@@ -47,6 +47,17 @@ bustap simulate --rules examples\rules.example.json --listen 192.168.0.11:502
 bustap simulate --handler examples\handler_example.py --connect 127.0.0.1:5555   :: VirtualBox UART
 ```
 
+## GUI
+
+```bat
+bustap gui            :: or bustap-gui after pip install, or gui.bat from source
+```
+
+A tkinter window (standard library, nothing extra to install) with one form per command. Each form
+shows the exact `bustap ...` command line it will run, streams the output into a log, and has
+**Stop** (clean stop, files are finalized) and, while capturing, a **Marker** box. Commands that
+change the PC (`connect ...`, `service start`) ask for confirmation first.
+
 ## How serial is captured
 
 ```
