@@ -74,6 +74,7 @@ No Python or pip needed: everything runs from this folder (copy it anywhere, e.g
   gui.bat                 desktop GUI
   run.bat <command>       command line, e.g.  run.bat doctor   run.bat list
   install_prereqs.bat     once per PC, as administrator: Npcap / USBPcap / com0com drivers
+                          (or GUI Setup tab -> "Install prerequisites...", or run.bat install-prereqs)
 
 Capture straight from this PC's ports:
   run.bat capture --eth all                      every Ethernet NIC (needs Npcap)

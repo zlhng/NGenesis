@@ -379,6 +379,19 @@ class MultiSimulateTests(unittest.TestCase):
         self.assertEqual(len([f for f in os.listdir(sdir) if f.startswith("sim_")]), 2)
 
 
+class PrereqTests(unittest.TestCase):
+    def test_installers_found_by_kind_newest_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            for f in ("npcap-1.79.exe", "npcap-1.90.exe", "USBPcapSetup-1.5.4.0.exe",
+                      "Setup_com0com_v3.0.0.0_W7_x64_signed.exe", "pyserial-3.5-py2.py3-none-any.whl",
+                      "readme.txt"):
+                open(os.path.join(d, f), "w").close()
+            found = tools.prereq_installers([d])
+            self.assertEqual(set(found), {"npcap", "usbpcap", "com0com", "pyserial"})
+            self.assertTrue(found["npcap"].endswith("npcap-1.90.exe"))
+            self.assertTrue(tools.prereq_present("pyserial"))
+
+
 class InterfaceTests(unittest.TestCase):
     DUMP = """1. \\Device\\NPF_{AAA} (Ethernet 2)
 2. \\Device\\NPF_{BBB} (Wi-Fi)

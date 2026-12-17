@@ -78,6 +78,64 @@ def is_admin() -> bool:
     return os.geteuid() == 0 if hasattr(os, "geteuid") else False
 
 
+# installer kind -> (filename patterns, what it gives)
+PREREQS: Dict[str, Tuple[Tuple[str, ...], str]] = {
+    "npcap":     (("npcap*.exe",), "Ethernet capture driver"),
+    "usbpcap":   (("usbpcap*.exe",), "USB capture driver (reboot after install)"),
+    "com0com":   (("setup_com0com*.exe", "com0com*.exe"), "virtual COM pairs (bridge mode)"),
+    "wireshark": (("wireshark*.exe",), "dumpcap/tshark (not needed when bundled)"),
+    "pyserial":  (("pyserial-*.whl",), "serial I/O library"),
+}
+
+
+def prereq_dirs() -> List[str]:
+    """prereqs\\ in a portable package, offline\\ in a repo checkout."""
+    return [d for d in (os.path.join(_HERE, "prereqs"), os.path.join(_HERE, "offline")) if os.path.isdir(d)]
+
+
+def prereq_installers(dirs: Optional[List[str]] = None) -> Dict[str, str]:
+    """kind -> newest installer file found (highest name wins)."""
+    import fnmatch
+    found: Dict[str, str] = {}
+    for d in prereq_dirs() if dirs is None else dirs:
+        for f in sorted(os.listdir(d)):
+            for kind, (pats, _) in PREREQS.items():
+                if any(fnmatch.fnmatch(f.lower(), p) for p in pats):
+                    found[kind] = os.path.join(d, f)
+    return found
+
+
+def prereq_present(kind: str) -> bool:
+    if kind == "npcap":
+        return service_state("npcap") not in ("not installed", "n/a (not Windows)")
+    if kind == "usbpcap":
+        return service_state("USBPcap") not in ("not installed", "n/a (not Windows)")
+    if kind == "com0com":
+        return bool(find("setupc"))
+    if kind == "wireshark":
+        return bool(find("dumpcap"))
+    if kind == "pyserial":
+        try:
+            import serial  # noqa: F401
+            return True
+        except ImportError:
+            return False
+    return False
+
+
+def install_prereq(kind: str, path: str) -> int:
+    """Run one installer and wait. Drivers get a UAC prompt; returns the exit code."""
+    if kind == "pyserial":
+        return subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", path]).returncode
+    if not IS_WIN:
+        raise SystemExit("installers are Windows programs")
+    if is_admin():
+        return subprocess.run([path]).returncode
+    ps = (f"$p = Start-Process -FilePath '{path.replace(chr(39), chr(39) * 2)}' -Verb RunAs -Wait -PassThru; "
+          "exit $p.ExitCode")
+    return subprocess.run(["powershell", "-NoProfile", "-Command", ps]).returncode
+
+
 def service_state(name: str) -> str:
     if not IS_WIN:
         return "n/a (not Windows)"

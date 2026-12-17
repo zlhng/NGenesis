@@ -13,6 +13,28 @@ from . import __version__, tools
 
 # ---------------------------------------------------------------- doctor / list
 
+def cmd_install_prereqs(a) -> int:
+    found = tools.prereq_installers()
+    if not found:
+        print("no installers found in prereqs\\ or offline\\")
+        return 1
+    todo = []
+    for kind, path in found.items():
+        have = tools.prereq_present(kind)
+        print(f"{kind:10} {'installed' if have else 'missing':10} {os.path.basename(path)}")
+        if not have or (a.all and kind != "wireshark"):
+            todo.append((kind, path))
+    if a.list or not todo:
+        return 0
+    rc = 0
+    for kind, path in todo:
+        print(f"installing {kind} ...")
+        code = tools.install_prereq(kind, path)
+        print(f"{kind}: {'done' if code == 0 else f'exit code {code}'}")
+        rc = rc or code
+    return rc
+
+
 def cmd_doctor(a) -> int:
     rows = []
     for name, (purpose, required, _) in tools.TOOLS.items():
@@ -279,6 +301,11 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("doctor", help="check external tools, services, rights")
     d.add_argument("--json", action="store_true")
     d.set_defaults(fn=cmd_doctor)
+
+    ip = sub.add_parser("install-prereqs", help="run the bundled driver/library installers (asks for admin)")
+    ip.add_argument("--all", action="store_true", help="also re-run installers for things already installed")
+    ip.add_argument("--list", action="store_true", help="only show what was found")
+    ip.set_defaults(fn=cmd_install_prereqs)
 
     l = sub.add_parser("list", help="interfaces, COM ports, com0com pairs, VMs")
     l.add_argument("--what", default="ifaces,com,vms")

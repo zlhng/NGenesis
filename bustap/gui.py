@@ -174,6 +174,7 @@ class App(tk.Tk):
         bar = ttk.Frame(f)
         bar.pack(fill="x")
         ttk.Button(bar, text="Re-check", command=self.refresh_setup).pack(side="left", **PAD)
+        ttk.Button(bar, text="Install prerequisites…", command=self._install_prereqs).pack(side="left", **PAD)
         ttk.Button(bar, text="Start Npcap/USBPcap services", command=self._start_services).pack(side="left", **PAD)
         ttk.Button(bar, text="List interfaces, COM ports, VMs", command=self._list_all).pack(side="left", **PAD)
         self.setup_log = LogBox(f)
@@ -216,6 +217,38 @@ class App(tk.Tk):
             for svc in tools.SERVICES:
                 log(f"{svc}: {tools.service_start(svc)}")
         self.bg(self.setup_log, work, lambda _: self.refresh_setup())
+
+    def _install_prereqs(self) -> None:
+        """Find bundled installers, ask which to run, then run them one by one (UAC per driver)."""
+        def scan(log):
+            found = tools.prereq_installers()
+            if not found:
+                log("no installers found in prereqs\\ or offline\\")
+            return [(k, p, tools.prereq_present(k)) for k, p in found.items()]
+
+        def ask(items):
+            if not items:
+                return
+            todo = [(k, p) for k, p, have in items if not have]
+            if not todo:
+                names = ", ".join(k for k, _, _ in items)
+                if not messagebox.askyesno("BusTap", f"Already installed: {names}.\n\nRun the installers again anyway?"):
+                    return
+                todo = [(k, p) for k, p, _ in items if k != "wireshark"]
+            lines = "\n".join(f"• {k}: {os.path.basename(p)}  ({tools.PREREQS[k][1]})" for k, p in todo)
+            if not messagebox.askyesno("BusTap", "Install these on this PC?\n\n" + lines +
+                                       "\n\nEach driver installer asks for administrator rights."):
+                return
+
+            def work(log):
+                for k, p in todo:
+                    log(f"installing {k}: {p}")
+                    code = tools.install_prereq(k, p)
+                    log(f"{k}: {'done' if code == 0 else f'exit code {code} (cancelled or failed)'}")
+                if any(k == "usbpcap" for k, _ in todo):
+                    log("USBPcap: reboot before capturing USB")
+            self.bg(self.setup_log, work, lambda _: self.refresh_setup(), label="Installing prerequisites")
+        self.bg(self.setup_log, scan, ask)
 
     def _list_all(self) -> None:
         def work(log):

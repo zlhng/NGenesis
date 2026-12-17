@@ -23,8 +23,10 @@ No internet on the target? Run `tools\fetch_offline.bat` on a connected PC and c
 The folder carries its own Python (with tkinter), pyserial, BusTap, a copy of the installed Wireshark
 (dumpcap/tshark/mergecap/extcap; `--wireshark DIR` or `--no-wireshark`), `tools\hub4com` if present, and every
 installer found in `offline\` under `prereqs\`. Unzip anywhere and use `gui.bat` / `run.bat`. Drivers can't be
-portable: run `install_prereqs.bat` once as administrator for Npcap (Ethernet), USBPcap (USB) and com0com
-(bridge mode). Direct COM capture needs no driver.
+portable: install Npcap (Ethernet), USBPcap (USB) and com0com (bridge mode) once per PC with the GUI's
+Setup tab → **Install prerequisites…**, `run.bat install-prereqs` (`--list` to only look), or
+`install_prereqs.bat` as administrator. Each installs only what is missing; each driver asks for UAC.
+Direct COM capture needs no driver.
 
 ## GUI
 
