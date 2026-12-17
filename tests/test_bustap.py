@@ -20,6 +20,9 @@ from bustap.pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_ETHERNET, LINKTYP
                            read_packets, split_by_time)
 from bustap.serialio import Framer, TimeOrder  # noqa: E402
 
+# socket:// test ports hand bytes over one at a time, so a busy machine can pause inside a
+# frame for a few ms (real COM ports report all waiting bytes); keep test frame gaps wide.
+GAP_MS = 30
 REQ, REP = bytes.fromhex("01 03 00 00 00 01 84 0a"), bytes.fromhex("01 03 02 00 2a 38 5b")
 
 
@@ -194,7 +197,7 @@ class BridgeCaptureTests(unittest.TestCase):
         s = session.Session(tmp, "bridge test")
         s.start()
         spec = session.SerialSpec(f"socket://127.0.0.1:{app_port}:socket://127.0.0.1:{dev_port}@115200")
-        s.add_serial_bridge(spec, 5, 0, 0, echo=False)
+        s.add_serial_bridge(spec, GAP_MS, 0, 0, echo=False)
         app_conn, _ = app_srv.accept()
         app_conn.settimeout(1)
         replies = []
@@ -206,7 +209,7 @@ class BridgeCaptureTests(unittest.TestCase):
             while len(got) < len(REP):
                 got += app_conn.recv(100)
             replies.append(got)
-            time.sleep(0.05)
+            time.sleep(0.1)
         s.mark("end")
         s.stop()
         app_conn.close()
@@ -232,6 +235,7 @@ def line_server():
 
     def conn():
         t.join(2)
+        time.sleep(0.2)     # pyserial flushes input while it opens the port: don't send before
         return box[0]
     return srv.getsockname()[1], conn
 
@@ -253,11 +257,11 @@ class DirectCaptureTests(unittest.TestCase):
         port, conn = line_server()
         s = session.Session(tempfile.mkdtemp(), "listen")
         s.start()
-        s.add_serial_direct(session.ComSpec(f"socket://127.0.0.1:{port}@115200"), 5, 0, 0, False)
+        s.add_serial_direct(session.ComSpec(f"socket://127.0.0.1:{port}@115200"), GAP_MS, 0, 0, False)
         line = conn()
         for _ in range(3):
             line.sendall(REP)
-            time.sleep(0.05)
+            time.sleep(0.1)
         s.stop()
         line.close()
         files = session.list_captures(s.dir)
@@ -272,13 +276,13 @@ class DirectCaptureTests(unittest.TestCase):
         s = session.Session(tempfile.mkdtemp(), "tap")
         s.start()
         spec = session.ComSpec(f"socket://127.0.0.1:{tx_port}+socket://127.0.0.1:{rx_port}@115200")
-        s.add_serial_direct(spec, 5, 0, 0, False)
+        s.add_serial_direct(spec, GAP_MS, 0, 0, False)
         tx, rx = tx_conn(), rx_conn()
         for _ in range(3):
             tx.sendall(REQ)          # what the app sent, heard on the TX-line port
-            time.sleep(0.02)
-            rx.sendall(REP)          # the device's answer, heard on the RX-line port
             time.sleep(0.05)
+            rx.sendall(REP)          # the device's answer, heard on the RX-line port
+            time.sleep(0.1)
         s.stop()
         tx.close(); rx.close()
         pk = list(read_packets(os.path.join(s.dir, session.list_captures(s.dir)[0])))
@@ -308,7 +312,7 @@ class OneFileTests(unittest.TestCase):
         port, conn = line_server()
         s = session.Session(tempfile.mkdtemp(), "one", one_file=True)
         s.start()
-        s.add_serial_direct(session.ComSpec(f"socket://127.0.0.1:{port}@115200"), 5, 0, 0, False)
+        s.add_serial_direct(session.ComSpec(f"socket://127.0.0.1:{port}@115200"), GAP_MS, 0, 0, False)
         tcp_capture(os.path.join(s.dir, "eth_Ethernet_2.pcapng"), t0=time.time())  # as dumpcap would
         line = conn()
         line.sendall(REP)
@@ -348,11 +352,12 @@ class MultiSimulateTests(unittest.TestCase):
         self.assertEqual(devs["COM2"]["baud"], 115200)
 
         apps = {name: line_server() for name in devs}      # the application side of each port
-        fleet = simulate.Fleet(log=lambda m: None)
+        self.log = []
+        fleet = simulate.Fleet(log=self.log.append)
         rec = os.path.join(sdir, "sim.pcapng")
         for name, d in devs.items():
             target = f"socket://127.0.0.1:{apps[name][0]}"
-            fleet.add(simulate.Device(d), "serial", target, d["baud"], 5,
+            fleet.add(simulate.Device(d), "serial", target, d["baud"], GAP_MS,
                       simulate.record_path(rec, target, True))
         fleet.start()
         got = {}
@@ -361,8 +366,11 @@ class MultiSimulateTests(unittest.TestCase):
             c.settimeout(2)
             c.sendall(req)
             buf = b""
-            while len(buf) < n:
-                buf += c.recv(100)
+            try:
+                while len(buf) < n:
+                    buf += c.recv(100)
+            except socket.timeout:
+                self.fail(f"{name}: no reply; simulator log: {self.log}")
             got[name] = buf
             c.close()
         fleet.stop()
@@ -388,6 +396,14 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(tools.resolve_ifaces(["5"], "eth", av), [("5", "5")])
         with self.assertRaises(SystemExit):
             tools.resolve_ifaces(["all"], "usb", av[:2])
+
+    def test_usb_hubs_from_usbpcapcmd_when_wireshark_has_no_extcap(self):
+        from unittest import mock
+        out = "extcap {version=1.5.4.0}\ninterface {value=\\\\.\\USBPcap1}{display=USBPcap1}\n"
+        with mock.patch.object(tools, "find", return_value="USBPcapCMD.exe"), \
+             mock.patch.object(tools, "run", return_value=subprocess.CompletedProcess([], 0, out, "")):
+            self.assertEqual(tools.usbpcap_interfaces(),
+                             [("\\\\.\\USBPcap1", "USBPcap1   [\\\\.\\USBPcap1]", "usb")])
 
 
 @unittest.skipUnless(sys.platform.startswith("win") and os.environ.get("BUSTAP_TEST_PORTABLE"),
