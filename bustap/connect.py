@@ -9,7 +9,10 @@ from . import tools
 
 def com0com_list() -> str:
     exe = tools.need("setupc")
-    return tools.run([exe, "list"], cwd=os.path.dirname(exe)).stdout
+    try:
+        return tools.run([exe, "list"], cwd=os.path.dirname(exe)).stdout
+    except OSError as e:   # WinError 740: this setupc build asks for elevation even to list
+        return f"(cannot list com0com pairs: {e.strerror or e}; run as administrator)"
 
 
 def com0com_pair(a: str, b: str, emulate_baud: bool = True) -> str:
