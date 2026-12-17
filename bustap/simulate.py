@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import socket
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .netparse import conversation
-from .pcapng import DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_USER0, Interface, PcapngWriter, read_packets
+from .pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_USER0, Interface, PcapngWriter,
+                     read_interfaces, read_packets)
 from .replay import steps_from_frames
 from .serialio import Framer, default_gap_ms, open_port
 
@@ -230,3 +232,120 @@ def gap_for(baud: Optional[int], gap_ms: Optional[float]) -> float:
     if gap_ms:
         return gap_ms
     return default_gap_ms(baud) if baud else 5.0
+
+
+# ---------------------------------------------------------------- many ports at once
+
+def serial_targets(items: List[str], default_baud: int) -> List[Tuple[str, int]]:
+    """'COM11', 'COM11@9600', 'COM11,COM12' or 'all' (every COM port on this PC)."""
+    from .tools import list_com_ports
+    out: List[Tuple[str, int]] = []
+    for item in items:
+        for part in item.split(","):
+            port, _, baud = part.strip().partition("@")
+            if not port:
+                continue
+            b = int(baud) if baud else default_baud
+            if port.lower() == "all":
+                found = [p["device"] for p in list_com_ports()]
+                if not found:
+                    raise SystemExit("error: --serial all: no COM ports found on this PC")
+                out += [(d, b) for d in found]
+            else:
+                out.append((port, b))
+    seen, uniq = set(), []
+    for port, b in out:
+        if port.upper() not in seen:
+            seen.add(port.upper())
+            uniq.append((port, b))
+    return uniq
+
+
+def learn_session(session_dir: str) -> Dict[str, dict]:
+    """Learn every serial device recorded in a capture session, one rule set per port name:
+    {'COM1': {'baud': 115200, 'rules': [...], 'files': [...]}}. Rotated files are combined."""
+    from .session import list_captures, load_meta
+    bauds = {src.get("dev"): src.get("baud") for src in load_meta(session_dir).get("sources", [])
+             if src.get("kind") == "serial"}
+    out: Dict[str, dict] = {}
+    for f in list_captures(session_dir):
+        path = os.path.join(session_dir, f)   # serial_*.pcapng, or a --one-file capture
+        for itf in read_interfaces(path):
+            if itf.linktype != LINKTYPE_USER0:
+                continue
+            d = out.setdefault(itf.name, {"baud": bauds.get(itf.name) or 9600, "rules": [],
+                                          "files": [], "default_reply": None})
+            d["files"].append(f)
+            known = {json.dumps(r["match"]) for r in d["rules"]}
+            for r in learn(path, iface=itf.name)["rules"]:
+                if json.dumps(r["match"]) not in known:
+                    d["rules"].append(r)
+    for name, d in out.items():
+        for i, r in enumerate(d["rules"], 1):
+            r["name"] = f"{name}-{i}"
+    return out
+
+
+class Fleet:
+    """Runs one Simulator per port/address, each on its own thread."""
+
+    def __init__(self, log=print):
+        self.log = log
+        self.items: List[Tuple[Simulator, str, str, Optional[int]]] = []
+        self.threads: List[threading.Thread] = []
+
+    def add(self, device: Device, kind: str, target: str, baud: Optional[int],
+            gap_ms: Optional[float], record: Optional[str]) -> Simulator:
+        """kind: serial | listen | connect"""
+        tag = f"[{target}] "
+        sim = Simulator(device, gap_for(baud if kind == "serial" else None, gap_ms), record, target,
+                        log=lambda m, t=tag: self.log(t + m.replace("\n", "\n" + t)))
+        self.items.append((sim, kind, target, baud))
+        return sim
+
+    def _run(self, sim: Simulator, kind: str, target: str, baud: Optional[int]) -> None:
+        try:
+            if kind == "serial":
+                sim.serve_serial(target, baud or 9600)
+            elif kind == "listen":
+                sim.serve_tcp_listen(target)
+            else:
+                sim.serve_tcp_connect(target)
+        except Exception as e:  # noqa: BLE001 - one bad port must not stop the others
+            self.log(f"[{target}] error: {e}")
+
+    def start(self) -> "Fleet":
+        for it in self.items:
+            t = threading.Thread(target=self._run, args=it, daemon=True)
+            t.start()
+            self.threads.append(t)
+        return self
+
+    def alive(self) -> bool:
+        return any(t.is_alive() for t in self.threads)
+
+    def wait(self) -> None:
+        while self.alive():
+            time.sleep(0.2)
+
+    def stop(self) -> None:
+        for sim, *_ in self.items:
+            sim.stop()
+        for t in self.threads:
+            t.join(timeout=2)
+
+    @property
+    def stats(self) -> dict:
+        tot = {"requests": 0, "replied": 0, "unmatched": 0}
+        for sim, *_ in self.items:
+            for k in tot:
+                tot[k] += sim.stats[k]
+        return tot
+
+
+def record_path(record: Optional[str], target: str, many: bool) -> Optional[str]:
+    """One recording per target when several run: sim.pcapng -> sim_COM11.pcapng."""
+    if not record or not many:
+        return record
+    stem, ext = os.path.splitext(record)
+    return f"{stem}_{re.sub(r'[^A-Za-z0-9_.-]+', '_', target).strip('_')}{ext or '.pcapng'}"

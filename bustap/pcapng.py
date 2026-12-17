@@ -341,3 +341,27 @@ def split_by_time(src: str, out_prefix: str, every_sec: float) -> List[str]:
     if w:
         w.close()
     return out
+
+
+def merge_files(files: List[str], out: str) -> int:
+    """Merge captures into one pcapng in timestamp order (mergecap stand-in, stdlib only).
+    Each (file, interface) keeps its own interface block, link type and name."""
+    import heapq
+    keys: dict = {}
+    for fi, path in enumerate(files):
+        for ii, itf in enumerate(read_interfaces(path)):
+            keys[(fi, ii)] = len(keys), itf
+
+    def stream(fi: int, path: str):
+        for p in read_packets(path):
+            yield p.ts, fi, p
+
+    n = 0
+    itfs = [itf for _i, itf in sorted(keys.values(), key=lambda x: x[0])]
+    with PcapngWriter(out, itfs) as w:
+        for _ts, fi, p in heapq.merge(*(stream(fi, f) for fi, f in enumerate(files)),
+                                      key=lambda x: (x[0], x[1])):
+            idx = keys.get((fi, p.iface), (0, None))[0]
+            w.write(idx, p.ts, p.data, p.direction)
+            n += 1
+    return n

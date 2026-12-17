@@ -94,16 +94,23 @@ def cmd_connect(a) -> int:
 # ---------------------------------------------------------------- capture & partition
 
 def cmd_capture(a) -> int:
-    from .session import Session, SerialSpec
-    if not (a.eth or a.usb or a.serial):
-        raise SystemExit("error: give at least one --eth, --usb or --serial source")
-    s = Session(a.out, a.name)
+    from .session import ComSpec, Session, SerialSpec
+    if not (a.eth or a.usb or a.serial or a.com):
+        raise SystemExit("error: give at least one --eth, --usb, --com or --serial source")
+    eth = tools.resolve_ifaces(a.eth or [], "eth")
+    usb = tools.resolve_ifaces(a.usb or [], "usb")
+    coms = [ComSpec(c) for c in a.com or []]
+    if a.one_file and (a.rotate_sec or a.rotate_mb):
+        raise SystemExit("error: --one-file merges everything at stop; leave out --rotate-sec/--rotate-mb")
+    s = Session(a.out, a.name, one_file=a.one_file)
     s.start()
     try:
-        for i in a.eth or []:
-            s.add_dumpcap(i, "eth", a.rotate_sec, a.rotate_mb)
-        for i in a.usb or []:
-            s.add_dumpcap(i, "usb", a.rotate_sec, a.rotate_mb)
+        for i, label in eth:
+            s.add_dumpcap(i, "eth", a.rotate_sec, a.rotate_mb, label)
+        for i, label in usb:
+            s.add_dumpcap(i, "usb", a.rotate_sec, a.rotate_mb, label)
+        for c in coms:
+            s.add_serial_direct(c, a.gap_ms, a.rotate_sec, a.rotate_mb, not a.quiet)
         for spec in a.serial or []:
             sp = SerialSpec(spec)
             if a.serial_backend == "hub4com":
@@ -200,38 +207,62 @@ def cmd_export(a) -> int:
 
 def cmd_simulate(a) -> int:
     from . import simulate as sim
-    if a.learn:
-        rules = sim.learn(a.learn, a.server_port, a.iface)
-        print(f"learned {len(rules['rules'])} request/reply rules from {a.learn}")
-    elif a.rules:
-        rules = sim.load_rules(a.rules)
-    else:
-        rules = {"rules": []}
-    if a.save_rules:
-        with open(a.save_rules, "w", encoding="utf-8") as f:
-            json.dump(rules, f, indent=2)
-        print(f"rules saved to {a.save_rules}")
-    if not (a.serial or a.listen or a.connect):
+    fleet = sim.Fleet()
+    if a.session:
+        # every serial device of a capture session, each on its own port
+        devs = sim.learn_session(a.session)
+        if not devs:
+            raise SystemExit(f"error: no serial captures in {a.session}")
+        mapping = dict(m.split("=", 1) for m in a.map or [])
         if a.save_rules:
-            return 0
-        raise SystemExit("error: give --serial PORT, --listen HOST:PORT or --connect HOST:PORT")
-    if not (rules["rules"] or a.handler or rules.get("default_reply")):
-        print("warning: no rules and no handler, the device will never answer", file=sys.stderr)
-    dev = sim.Device(rules, a.handler)
-    s = sim.Simulator(dev, sim.gap_for(a.baud if a.serial else None, a.gap_ms), a.record,
-                      a.serial or a.listen or a.connect)
-    try:
-        if a.serial:
-            s.serve_serial(a.serial, a.baud)
-        elif a.listen:
-            s.serve_tcp_listen(a.listen)
+            with open(a.save_rules, "w", encoding="utf-8") as f:
+                json.dump(devs, f, indent=2)
+            print(f"rules saved to {a.save_rules}")
+        plan = []
+        for name, d in devs.items():
+            port = mapping.get(name, name if "+" not in name else None)
+            print(f"{name}: {len(d['rules'])} rules learned"
+                  + (f" -> {port} @{d['baud']}" if port else " (skipped: tap capture, give --map)"))
+            if port:
+                plan.append((name, port, d))
+        for name, port, d in plan:
+            fleet.add(sim.Device(d, a.handler), "serial", port, d["baud"], a.gap_ms,
+                      sim.record_path(a.record, port, len(plan) > 1))
+    else:
+        if a.learn:
+            rules = sim.learn(a.learn, a.server_port, a.iface)
+            print(f"learned {len(rules['rules'])} request/reply rules from {a.learn}")
+        elif a.rules:
+            rules = sim.load_rules(a.rules)
         else:
-            s.serve_tcp_connect(a.connect)
+            rules = {"rules": []}
+        if a.save_rules:
+            with open(a.save_rules, "w", encoding="utf-8") as f:
+                json.dump(rules, f, indent=2)
+            print(f"rules saved to {a.save_rules}")
+        targets = [("serial", p, b) for p, b in sim.serial_targets(a.serial or [], a.baud)]
+        targets += [("listen", x, None) for x in a.listen or []]
+        targets += [("connect", x, None) for x in a.connect or []]
+        if not targets:
+            if a.save_rules:
+                return 0
+            raise SystemExit("error: give --serial PORT|all, --listen HOST:PORT or --connect HOST:PORT")
+        if not (rules["rules"] or a.handler or rules.get("default_reply")):
+            print("warning: no rules and no handler, the device will never answer", file=sys.stderr)
+        for kind, target, baud in targets:      # own Device per port: reply cycles stay per port
+            fleet.add(sim.Device(rules, a.handler), kind, target, baud, a.gap_ms,
+                      sim.record_path(a.record, target, len(targets) > 1))
+    if not fleet.items:
+        raise SystemExit("error: nothing to simulate")
+    print(f"simulating on {len(fleet.items)} port(s); Ctrl+C to stop")
+    fleet.start()
+    try:
+        fleet.wait()
     except KeyboardInterrupt:
         pass
     finally:
-        s.stop()
-        print(f"stats: {s.stats}")
+        fleet.stop()
+        print(f"stats: {fleet.stats}")
     return 0
 
 
@@ -279,12 +310,17 @@ def build_parser() -> argparse.ArgumentParser:
     cap = sub.add_parser("capture", help="record a session")
     cap.add_argument("--name", default="session")
     cap.add_argument("--out", default="sessions")
-    cap.add_argument("--eth", action="append", help="dumpcap interface (name or number)")
-    cap.add_argument("--usb", action="append", help=r"USBPcap interface, e.g. \\.\USBPcap1")
+    cap.add_argument("--eth", action="append", help="dumpcap interface (name or number), or 'all'")
+    cap.add_argument("--usb", action="append", help=r"USBPcap interface, e.g. \\.\USBPcap1, or 'all'")
+    cap.add_argument("--com", action="append",
+                     help="direct COM capture, no com0com: PORT@baud (listen, frames are RX) "
+                          "or TXPORT+RXPORT@baud (two-port Y-cable tap)")
     cap.add_argument("--serial", action="append", help="APP_PORT:DEVICE_PORT@baud, e.g. CNCB0:COM1@115200")
     cap.add_argument("--serial-backend", choices=["bridge", "hub4com"], default="bridge")
     cap.add_argument("--hub-mon", help="hub4com monitors TXHUB=TXREAD,RXHUB=RXREAD")
     cap.add_argument("--gap-ms", type=float, help="serial frame gap (default 3.5 char times)")
+    cap.add_argument("--one-file", action="store_true",
+                     help="put every source (Ethernet, USB, COM) into one capture_all.pcapng")
     cap.add_argument("--rotate-sec", type=int, default=0)
     cap.add_argument("--rotate-mb", type=int, default=0)
     cap.add_argument("--duration", type=float, default=0, help="stop after N seconds")
@@ -335,10 +371,15 @@ def build_parser() -> argparse.ArgumentParser:
     e.set_defaults(fn=cmd_export)
 
     s = sub.add_parser("simulate", help="act as a device")
-    s.add_argument("--serial", help="port to answer on, e.g. COM11")
-    s.add_argument("--baud", type=int, default=9600)
-    s.add_argument("--listen", help="HOST:PORT to listen on")
-    s.add_argument("--connect", help="HOST:PORT to connect to (e.g. VirtualBox tcpserver UART)")
+    s.add_argument("--serial", action="append",
+                   help="port(s) to answer on: COM11, COM11@9600, COM11,COM12 or 'all'; repeatable")
+    s.add_argument("--baud", type=int, default=9600, help="baud for --serial ports without @baud")
+    s.add_argument("--listen", action="append", help="HOST:PORT to listen on; repeatable")
+    s.add_argument("--connect", action="append",
+                   help="HOST:PORT to connect to (e.g. VirtualBox tcpserver UART); repeatable")
+    s.add_argument("--session", help="capture session: simulate every recorded serial device at once")
+    s.add_argument("--map", action="append", metavar="REC=PORT",
+                   help="with --session: answer for recorded port REC on PORT (default: same name)")
     s.add_argument("--rules", help="rules JSON")
     s.add_argument("--learn", help="capture to learn request/reply pairs from")
     s.add_argument("--server-port", type=int, help="with --learn on a TCP capture")

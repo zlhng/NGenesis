@@ -26,20 +26,21 @@ Spec: https://claude.ai/artifact/9kVL3yhbnDUmMSaTJGVaqV · Whiteboard: https://c
 | `bustap/cli.py` | argparse commands, thin; logic lives in modules below |
 | `bustap/gui.py` | tkinter GUI over the same modules; worker threads talk to Tk only via `App.ui()` / log queue |
 | `bustap/pcapng.py` | writer, rotating writer, reader (pcapng + pcap), window copy, time split |
-| `bustap/serialio.py` | gap framer, SerialBridge (MITM), MonitorReader (hub4com) |
+| `bustap/serialio.py` | gap framer, SerialBridge (MITM), MonitorReader (hub4com, direct `--com` listen/tap) |
 | `bustap/session.py` | capture session lifecycle, markers, slice, split |
 | `bustap/netparse.py` | Ethernet/NULL/raw IP -> TCP/UDP payloads, conversation() |
 | `bustap/replay.py` | timed replay + reply comparison (serial, TCP) |
 | `bustap/export.py` | CSV/JSON/hex, tshark decode, mergecap |
-| `bustap/simulate.py` | rules, learn-from-capture, Python handler, serial/TCP transports |
+| `bustap/simulate.py` | rules, learn-from-capture/session, Python handler, serial/TCP transports, `Fleet` (many ports) |
 | `bustap/connect.py` | setupc, VBoxManage, netsh wrappers |
-| `bustap/tools.py` | binary discovery, services, admin check |
+| `bustap/tools.py` | binary discovery (incl. portable `wireshark\`), interface listing/`all`, services, admin check |
+| `tools/build_portable.py` | builds `dist\BusTap-portable` (own Python+tkinter, pyserial, Wireshark copy, `offline\` installers) |
 
 ## Dev workflow
 - Run: `run.bat <command>` (Windows) or `PYTHONPATH=. python -m bustap <command>`. GUI: `gui.bat` or `bustap gui`.
   Both .bat files use `.venv` when it exists.
 - Test: `python -m unittest discover -s tests -v` — must pass before every commit (GUI test needs a display:
-  `xvfb-run` on Linux, skipped otherwise). Never touch Tk widgets from a worker thread; use `App.ui()`. Tests use pyserial
+  `xvfb-run` on Linux, skipped otherwise; the portable build test runs only with `BUSTAP_TEST_PORTABLE=1`). Never touch Tk widgets from a worker thread; use `App.ui()`. Tests use pyserial
   `socket://` URLs and local TCP instead of hardware; add a test the same way for every new feature.
 - Style: Python 3.10+, type hints, small functions, no global state except in handlers.
 - Commit messages: imperative, one topic per commit.

@@ -17,6 +17,11 @@ from typing import Callable, List, Optional
 from . import __version__, tools
 
 PAD = {"padx": 6, "pady": 4}
+SERIAL_MODES = {
+    "listen": "A = the PC's own COM port to record (nothing else may open it); B unused",
+    "tap": "A = port wired to the TX line (app->device), B = port wired to the RX line (Y-cable)",
+    "bridge": "A = com0com end the app does NOT open, B = device port (BusTap forwards both ways)",
+}
 
 
 def open_path(path: str) -> None:
@@ -229,19 +234,7 @@ class App(tk.Tk):
 
     def load_interfaces(self) -> List[tuple]:
         """[(capture name, label, 'eth'|'usb')] from tshark -D (lists extcap) or dumpcap -D."""
-        exe = tools.find("tshark") or tools.find("dumpcap")
-        if not exe:
-            return []
-        out = tools.run([exe, "-D"], check=False).stdout
-        res = []
-        for line in out.splitlines():
-            m = re.match(r"\s*\d+\.\s+(\S+)(?:\s+\((.*)\))?", line)
-            if not m:
-                continue
-            name, desc = m.group(1), m.group(2) or ""
-            kind = "usb" if "usbpcap" in name.lower() else "eth"
-            res.append((name, f"{desc or name}   [{name}]", kind))
-        return res
+        return [i for i in tools.list_capture_interfaces() if i[2] in ("eth", "usb")]
 
     # ------------------------------------------------------------ Capture
     def _tab_capture(self, f: ttk.Frame) -> None:
@@ -257,22 +250,33 @@ class App(tk.Tk):
         lf.pack(side="left", fill="both", expand=True, **PAD)
         self.iface_list = tk.Listbox(lf, selectmode="extended", height=7, exportselection=False)
         self.iface_list.pack(fill="both", expand=True, **PAD)
-        ttk.Button(lf, text="Refresh interfaces", command=self._refresh_ifaces).pack(anchor="w", **PAD)
+        ib = ttk.Frame(lf)
+        ib.pack(fill="x")
+        ttk.Button(ib, text="Refresh interfaces", command=self._refresh_ifaces).pack(side="left", **PAD)
+        ttk.Button(ib, text="All Ethernet", command=lambda: self._select_kind("eth")).pack(side="left", **PAD)
+        ttk.Button(ib, text="All USB", command=lambda: self._select_kind("usb")).pack(side="left", **PAD)
 
-        sf = ttk.LabelFrame(mid, text="Serial taps (app port = com0com end the app does NOT open)")
+        sf = ttk.LabelFrame(mid, text="Serial (COM) sources")
         sf.pack(side="left", fill="both", expand=True, **PAD)
-        self.ser_tv = ttk.Treeview(sf, columns=("app", "dev", "baud"), show="headings", height=4)
-        for c, t in (("app", "App-side port"), ("dev", "Device port"), ("baud", "Baud")):
+        self.ser_tv = ttk.Treeview(sf, columns=("mode", "a", "b", "baud"), show="headings", height=4)
+        for c, t, wd in (("mode", "Mode", 70), ("a", "Port A", 100), ("b", "Port B", 100), ("baud", "Baud", 70)):
             self.ser_tv.heading(c, text=t)
-            self.ser_tv.column(c, width=110)
-        self.ser_tv.grid(row=0, column=0, columnspan=6, sticky="nsew", **PAD)
+            self.ser_tv.column(c, width=wd)
+        self.ser_tv.grid(row=0, column=0, columnspan=8, sticky="nsew", **PAD)
+        self.ser_mode = tk.StringVar(value="listen")
         self.ser_app, self.ser_dev, self.ser_baud = tk.StringVar(), tk.StringVar(), tk.StringVar(value="115200")
-        self.ser_app_cb = labeled(sf, "App", self.ser_app, 9, row=1, col=0, values=[])
-        self.ser_dev_cb = labeled(sf, "Device", self.ser_dev, 9, row=1, col=2, values=[])
-        labeled(sf, "Baud", self.ser_baud, 8, row=1, col=4,
+        mcb = labeled(sf, "Mode", self.ser_mode, 7, row=1, col=0, values=list(SERIAL_MODES))
+        mcb.configure(state="readonly")
+        mcb.bind("<<ComboboxSelected>>", lambda _e: self._ser_help.set(SERIAL_MODES[self.ser_mode.get()]))
+        self.ser_app_cb = labeled(sf, "A", self.ser_app, 9, row=1, col=2, values=[])
+        self.ser_dev_cb = labeled(sf, "B", self.ser_dev, 9, row=1, col=4, values=[])
+        labeled(sf, "Baud", self.ser_baud, 8, row=1, col=6,
                 values=["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"])
+        self._ser_help = tk.StringVar(value=SERIAL_MODES["listen"])
+        ttk.Label(sf, textvariable=self._ser_help, foreground="gray").grid(
+            row=2, column=0, columnspan=8, sticky="w", **PAD)
         bf = ttk.Frame(sf)
-        bf.grid(row=2, column=0, columnspan=6, sticky="w")
+        bf.grid(row=3, column=0, columnspan=8, sticky="w")
         ttk.Button(bf, text="Add", command=self._add_serial).pack(side="left", **PAD)
         ttk.Button(bf, text="Remove", command=lambda: [self.ser_tv.delete(i) for i in self.ser_tv.selection()]).pack(side="left", **PAD)
         ttk.Button(bf, text="Refresh COM ports", command=self._refresh_com).pack(side="left", **PAD)
@@ -288,6 +292,8 @@ class App(tk.Tk):
         labeled(opt, "…or every MB", self.cap_rmb, 6, row=1, col=2)
         self.cap_echo = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text="Show serial frames live", variable=self.cap_echo).grid(row=1, column=4, columnspan=2, sticky="w", **PAD)
+        self.cap_one = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Everything in one file (capture_all.pcapng)", variable=self.cap_one).grid(row=2, column=0, columnspan=4, sticky="w", **PAD)
 
         run = ttk.Frame(f)
         run.pack(fill="x", **PAD)
@@ -323,15 +329,25 @@ class App(tk.Tk):
             cb.configure(values=ports)
         self.cap_log.append(f"COM ports: {', '.join(ports) or '(none)'}")
 
+    def _select_kind(self, kind: str) -> None:
+        if not self._ifaces:
+            self.cap_log.append("press Refresh interfaces first")
+        for i, (name, label, k) in enumerate(self._ifaces):
+            if k == kind and not (kind == "eth" and "loopback" in (name + label).lower()):
+                self.iface_list.selection_set(i)
+
     def _add_serial(self) -> None:
+        mode = self.ser_mode.get()
         a, d, b = self.ser_app.get().strip(), self.ser_dev.get().strip(), self.ser_baud.get().strip()
-        if not (a and d and b.isdigit()):
-            messagebox.showwarning("BusTap", "Give the app-side port, the device port and a numeric baud.")
+        if mode == "listen":
+            d = ""
+        if not (a and (d or mode == "listen") and b.isdigit()):
+            messagebox.showwarning("BusTap", f"{mode}: {SERIAL_MODES[mode]}, and a numeric baud.")
             return
-        self.ser_tv.insert("", "end", values=(a, d, b))
+        self.ser_tv.insert("", "end", values=(mode, a, d, b))
 
     def _start_capture(self) -> None:
-        from .session import SerialSpec, Session
+        from .session import ComSpec, SerialSpec, Session
         eth = [self._ifaces[i] for i in self.iface_list.curselection()]
         serials = [self.ser_tv.item(i, "values") for i in self.ser_tv.get_children()]
         if not eth and not serials:
@@ -344,12 +360,22 @@ class App(tk.Tk):
             messagebox.showwarning("BusTap", "Rotation and gap must be numbers.")
             return
         log = self.logger(self.cap_log)
-        s = Session(self.sessions_root.get(), self.cap_name.get() or "session", log=log)
+        if self.cap_one.get() and (rsec or rmb):
+            messagebox.showwarning("BusTap", "One file and new-file-every-s/MB don't mix: set rotation to 0.")
+            return
+        s = Session(self.sessions_root.get(), self.cap_name.get() or "session", log=log,
+                    one_file=self.cap_one.get())
         s.start()
         try:
-            for name, _label, kind in eth:
-                s.add_dumpcap(name, kind, rsec, rmb)
-            for app, dev, baud in serials:
+            for name, label, kind in eth:
+                s.add_dumpcap(name, kind, rsec, rmb, tools.friendly(label))
+            for mode, app, dev, baud in serials:
+                if mode == "listen":
+                    s.add_serial_direct(ComSpec(f"{app}@{baud}"), gap, rsec, rmb, self.cap_echo.get())
+                    continue
+                if mode == "tap":
+                    s.add_serial_direct(ComSpec(f"{app}+{dev}@{baud}"), gap, rsec, rmb, self.cap_echo.get())
+                    continue
                 spec = SerialSpec(f"{app}:{dev}@{baud}")
                 if self.cap_backend.get() == "hub4com":
                     s.add_serial_hub4com(spec, self.cap_hubmon.get(), gap, rsec, rmb, self.cap_echo.get())
@@ -635,6 +661,10 @@ class App(tk.Tk):
         ttk.Button(src, text="Browse…", command=lambda: self._pick(self.sm_learn)).grid(row=0, column=4, **PAD)
         ttk.Label(src, text="TCP server port (blank = serial)").grid(row=1, column=1, sticky="e")
         ttk.Entry(src, textvariable=self.sm_lport, width=7).grid(row=1, column=2, sticky="w", **PAD)
+        ttk.Button(src, text="Whole session…", command=self._pick_sim_session).grid(row=1, column=4, **PAD)
+        self.sm_map = tk.StringVar()
+        ttk.Label(src, text="Session: recorded=port").grid(row=1, column=5, sticky="e")
+        ttk.Entry(src, textvariable=self.sm_map, width=22).grid(row=1, column=6, sticky="w", **PAD)
         ttk.Radiobutton(src, text="Rules file (JSON)", value="rules", variable=self.sm_src).grid(row=2, column=0, sticky="w", **PAD)
         ttk.Entry(src, textvariable=self.sm_rules, width=50).grid(row=2, column=1, columnspan=3, sticky="we", **PAD)
         ttk.Button(src, text="Browse…", command=lambda: self._pick(self.sm_rules, (("Rules", "*.json"),))).grid(row=2, column=4, **PAD)
@@ -652,6 +682,8 @@ class App(tk.Tk):
         ttk.Radiobutton(tr, text="COM port", value="serial", variable=self.sm_tr).grid(row=0, column=0, sticky="w", **PAD)
         self.sm_port_cb = ttk.Combobox(tr, textvariable=self.sm_port, width=10, postcommand=lambda: self.sm_port_cb.configure(values=self.com_ports()))
         self.sm_port_cb.grid(row=0, column=1, **PAD)
+        ttk.Button(tr, text="All", width=4, command=lambda: (self.sm_tr.set("serial"), self.sm_port.set("all"))).grid(row=0, column=8, **PAD)
+        ttk.Label(tr, text="COM: one port, COM11,COM12 or all", foreground="gray").grid(row=2, column=4, columnspan=4, sticky="w", **PAD)
         ttk.Label(tr, text="Baud").grid(row=0, column=2)
         ttk.Entry(tr, textvariable=self.sm_baud, width=8).grid(row=0, column=3, **PAD)
         ttk.Radiobutton(tr, text="TCP listen", value="listen", variable=self.sm_tr).grid(row=1, column=0, sticky="w", **PAD)
@@ -683,12 +715,23 @@ class App(tk.Tk):
         if p:
             var.set(p)
 
+    def _pick_sim_session(self) -> None:
+        d = filedialog.askdirectory(initialdir=self.sessions_root.get())
+        if d:
+            self.sm_src.set("learn")
+            self.sm_learn.set(d)
+
+    def _sim_is_session(self) -> bool:
+        return self.sm_src.get() == "learn" and os.path.isdir(self.sm_learn.get())
+
     def _sim_rules(self) -> dict:
         from . import simulate as sim
         src = self.sm_src.get()
+        if self._sim_is_session():
+            return sim.learn_session(self.sm_learn.get())
         if src == "learn":
             if not os.path.isfile(self.sm_learn.get()):
-                raise ValueError("pick a capture to learn from")
+                raise ValueError("pick a capture (or a session folder) to learn from")
             port = int(self.sm_lport.get()) if self.sm_lport.get().strip() else None
             return sim.learn(self.sm_learn.get(), port)
         if src == "rules":
@@ -705,36 +748,49 @@ class App(tk.Tk):
         if p:
             with open(p, "w", encoding="utf-8") as fh:
                 json.dump(rules, fh, indent=2)
-            self.sm_log.append(f"saved {len(rules['rules'])} rules to {p}")
+            n = len(rules["rules"]) if "rules" in rules else sum(len(d["rules"]) for d in rules.values())
+            self.sm_log.append(f"saved {n} rules to {p}")
 
     def _start_sim(self) -> None:
         from . import simulate as sim
+        log = self.logger(self.sm_log)
+        fleet = sim.Fleet(log=log)
+        handler = self.sm_handler.get().strip() or None
+        gap = float(self.sm_gap.get()) if self.sm_gap.get().strip() else None
+        record = self.sm_record.get().strip() or None
         try:
             rules = self._sim_rules()
-            dev = sim.Device(rules, self.sm_handler.get().strip() or None)
-            tr = self.sm_tr.get()
-            baud = int(self.sm_baud.get()) if tr == "serial" else None
-            gap = sim.gap_for(baud, float(self.sm_gap.get()) if self.sm_gap.get().strip() else None)
-        except Exception as e:  # noqa: BLE001
+            if self._sim_is_session():
+                mapping = dict(m.strip().split("=", 1) for m in self.sm_map.get().split(",") if "=" in m)
+                for name, d in rules.items():
+                    port = mapping.get(name, name if "+" not in name else None)
+                    if port:
+                        fleet.add(sim.Device(d, handler), "serial", port, d["baud"], gap,
+                                  sim.record_path(record, port, len(rules) > 1))
+                summary = ", ".join(f"{n}: {len(d['rules'])} rules" for n, d in rules.items())
+            else:
+                tr = self.sm_tr.get()
+                if tr == "serial":
+                    targets = [("serial", p, b) for p, b in
+                               sim.serial_targets([self.sm_port.get()], int(self.sm_baud.get()))]
+                else:
+                    t = (self.sm_listen if tr == "listen" else self.sm_connect).get().strip()
+                    targets = [(tr, t, None)] if t else []
+                for kind, target, baud in targets:
+                    fleet.add(sim.Device(rules, handler), kind, target, baud, gap,
+                              sim.record_path(record, target, len(targets) > 1))
+                summary = f"{len(rules.get('rules', []))} rules loaded"
+        except (Exception, SystemExit) as e:  # noqa: BLE001
             messagebox.showwarning("BusTap", f"Cannot start the device: {e}")
             return
-        target = {"serial": self.sm_port.get(), "listen": self.sm_listen.get(), "connect": self.sm_connect.get()}[tr]
-        if not target.strip():
-            messagebox.showwarning("BusTap", "Give a port or address.")
+        if not fleet.items:
+            messagebox.showwarning("BusTap", "Give a port or address (or a session with mapped ports).")
             return
         self.sm_log.clear()
-        self.sm_log.append(f"{len(rules.get('rules', []))} rules loaded")
-        self.sim = sim.Simulator(dev, gap, self.sm_record.get().strip() or None, target, log=self.logger(self.sm_log))
-        s = self.sim
-
-        def work(log):
-            if tr == "serial":
-                s.serve_serial(target, baud)
-            elif tr == "listen":
-                s.serve_tcp_listen(target)
-            else:
-                s.serve_tcp_connect(target)
-        self.bg(self.sm_log, work, lambda _r: self._sim_ended(s))
+        self.sm_log.append(f"{summary} · {len(fleet.items)} port(s)")
+        self.sim = fleet
+        fleet.start()
+        self.bg(self.sm_log, lambda _log: fleet.wait(), lambda _r: self._sim_ended(fleet))
         self.sm_start.configure(state="disabled")
         self.sm_stop.configure(state="normal")
         self._tick_sim()

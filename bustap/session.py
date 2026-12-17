@@ -14,7 +14,7 @@ from typing import List, Optional
 
 from . import tools
 from .pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_USER0, Interface,
-                     RotatingWriter, copy_window, split_by_time)
+                     RotatingWriter, copy_window, merge_files, split_by_time)
 from .serialio import MonitorReader, SerialBridge, TimeOrder, default_gap_ms
 
 
@@ -39,9 +39,33 @@ class SerialSpec:
         self.baud = int(m.group(3) or 9600)
 
 
+class ComSpec:
+    """Direct capture on the PC's own COM ports, no com0com:
+    PORT@baud            listen on one port; every frame is RX (what the line sends to the PC)
+    TXPORT+RXPORT@baud   two-port Y-cable tap: TXPORT hears app->device, RXPORT device->app
+    """
+
+    def __init__(self, text: str):
+        port = r"(?:[a-z]+://[^:@+]+:\d+|[^:@+]+)"
+        m = re.fullmatch(rf"({port})(?:\+({port}))?(?:@(\d+))?", text.strip())
+        if not m:
+            raise SystemExit(f"error: bad --com '{text}', expected PORT@baud or TXPORT+RXPORT@baud")
+        first, second = m.group(1), m.group(2)
+        self.tx, self.rx = (first, second) if second else (None, first)
+        self.baud = int(m.group(3) or 9600)
+
+    @property
+    def name(self) -> str:
+        return self.rx if self.tx is None else f"{self.tx}+{self.rx}"
+
+
 class Session:
-    def __init__(self, root: str, name: str, log=print):
+    ONE_FILE = "capture_all.pcapng"
+
+    def __init__(self, root: str, name: str, log=print, one_file: bool = False):
+        """one_file: at stop, merge every source (Ethernet, USB, COM) into capture_all.pcapng."""
         self.log = log
+        self.one_file = one_file
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.dir = os.path.abspath(os.path.join(root, f"{_safe(name)}_{stamp}"))
         os.makedirs(self.dir, exist_ok=True)
@@ -53,12 +77,23 @@ class Session:
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ sources
-    def add_dumpcap(self, iface: str, kind: str, rotate_sec: int, rotate_mb: int) -> None:
+    def add_dumpcap(self, iface: str, kind: str, rotate_sec: int, rotate_mb: int,
+                    label: Optional[str] = None) -> None:
+        """label: friendly adapter name (e.g. 'Ethernet 2') used for the file name."""
         if kind == "usb":
             exe = tools.find("tshark") or tools.need("dumpcap")   # tshark runs the USBPcap extcap
+            if not tools.is_admin():
+                self.log("warning: USB capture needs administrator rights; "
+                         "run as administrator or this USB source records nothing")
         else:
             exe = tools.need("dumpcap")
-        out = os.path.join(self.dir, f"{kind}_{_safe(iface)}.pcapng")
+        stem = f"{kind}_{_safe(label or iface)}"
+        taken = {os.path.basename(x["cmd"][x["cmd"].index("-w") + 1])
+                 for x in self.meta["sources"] if "cmd" in x and "-w" in x["cmd"]}
+        n, out = 1, os.path.join(self.dir, stem + ".pcapng")
+        while os.path.basename(out) in taken:
+            n += 1
+            out = os.path.join(self.dir, f"{stem}_{n}.pcapng")
         args = [exe, "-i", iface, "-w", out, "-q"]
         if rotate_sec:
             args += ["-b", f"duration:{rotate_sec}"]
@@ -70,12 +105,16 @@ class Session:
         p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                              creationflags=flags)
         self.procs.append(p)
-        self.meta["sources"].append({"kind": kind, "iface": iface, "cmd": args})
+        self.meta["sources"].append({"kind": kind, "iface": iface, "label": label or iface,
+                                     "cmd": args})
 
     def _serial_writer(self, spec: SerialSpec, rotate_sec: int, rotate_mb: int) -> RotatingWriter:
-        itf = Interface(LINKTYPE_USER0, name=spec.dev,
-                        description=f"BusTap serial {spec.app}<->{spec.dev} @{spec.baud}")
-        w = RotatingWriter(os.path.join(self.dir, f"serial_{_safe(spec.dev)}"), [itf],
+        return self._writer(spec.dev, f"BusTap serial {spec.app}<->{spec.dev} @{spec.baud}",
+                            rotate_sec, rotate_mb)
+
+    def _writer(self, name: str, desc: str, rotate_sec: int, rotate_mb: int) -> RotatingWriter:
+        itf = Interface(LINKTYPE_USER0, name=name, description=desc)
+        w = RotatingWriter(os.path.join(self.dir, f"serial_{_safe(name)}"), [itf],
                            rotate_sec, rotate_mb * 1_000_000)
         self.writers.append(w)
         return w
@@ -123,6 +162,23 @@ class Session:
                                      "dev": spec.dev, "baud": spec.baud, "monitor": mon,
                                      "cmd": args})
 
+    def add_serial_direct(self, spec: ComSpec, gap_ms: Optional[float], rotate_sec: int,
+                          rotate_mb: int, echo: bool) -> None:
+        """Read the PC's own COM port(s) directly. Listen mode keeps the port open, so the
+        application must not use it; a Y-cable tap only listens and never sends."""
+        mode = "listen" if spec.tx is None else "tap"
+        desc = (f"BusTap direct {spec.rx} @{spec.baud}" if mode == "listen" else
+                f"BusTap tap TX={spec.tx} RX={spec.rx} @{spec.baud}")
+        w = self._writer(spec.name, desc, rotate_sec, rotate_mb)
+        order = TimeOrder(self._sink(w, echo))
+        readers = [(spec.rx, DIR_INBOUND)] + ([(spec.tx, DIR_OUTBOUND)] if spec.tx else [])
+        for port, direction in readers:
+            self.serial_objs.append(
+                MonitorReader(port, spec.baud, direction, None, gap_ms, order).start())
+        self.meta["sources"].append({"kind": "serial", "backend": mode, "dev": spec.name,
+                                     "tx": spec.tx, "rx": spec.rx, "baud": spec.baud,
+                                     "gap_ms": gap_ms or default_gap_ms(spec.baud)})
+
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
         self.meta["started"] = time.time()
@@ -148,9 +204,37 @@ class Session:
             err = p.stderr.read().decode(errors="replace").strip() if p.stderr else ""
             if p.returncode not in (0, 1, None, -15, 15) and err:
                 self.log(f"warning: capture process said: {err[:400]}")
+        for src in self.meta["sources"]:
+            if "-w" in src.get("cmd", []):
+                stem = os.path.splitext(src["cmd"][src["cmd"].index("-w") + 1])[0]
+                if not glob.glob(stem + "*"):
+                    self.log(f"warning: {src['kind']} {src.get('label', src['iface'])} recorded "
+                             "nothing (no rights, or the interface is down)")
         self.meta["stopped"] = time.time()
         self.meta["stopped_iso"] = _now_iso(self.meta["stopped"])
+        if self.one_file:
+            self._merge_all()
         self.save()
+
+    def _merge_all(self) -> None:
+        parts = [f for f in list_captures(self.dir) if f != self.ONE_FILE]
+        if not parts:
+            return
+        out = os.path.join(self.dir, self.ONE_FILE)
+        paths = [os.path.join(self.dir, f) for f in parts]
+        exe = tools.find("mergecap")
+        try:
+            if exe:     # keeps every block of dumpcap/USBPcap files untouched
+                tools.run([exe, "-F", "pcapng", "-w", out] + paths)
+            else:
+                merge_files(paths, out)
+        except (SystemExit, OSError, ValueError) as e:
+            self.log(f"warning: could not merge into one file, parts kept: {e}")
+            return
+        for p in paths:
+            os.remove(p)
+        self.meta["merged_from"] = parts
+        self.log(f"merged {len(parts)} source file(s) -> {self.ONE_FILE}")
 
     def save(self) -> None:
         self.meta["files"] = list_captures(self.dir)

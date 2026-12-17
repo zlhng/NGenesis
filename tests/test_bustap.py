@@ -12,9 +12,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bustap import export, netparse, replay, session, simulate  # noqa: E402
+import subprocess  # noqa: E402
+
+from bustap import export, netparse, replay, session, simulate, tools  # noqa: E402
 from bustap.pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_ETHERNET, LINKTYPE_USER0,  # noqa: E402
-                           Interface, PcapngWriter, copy_window, read_interfaces,
+                           Interface, PcapngWriter, copy_window, merge_files, read_interfaces,
                            read_packets, split_by_time)
 from bustap.serialio import Framer, TimeOrder  # noqa: E402
 
@@ -216,6 +218,195 @@ class BridgeCaptureTests(unittest.TestCase):
         out = session.slice_session(s.dir, "middle", "end")
         self.assertEqual(len(list(read_packets(os.path.join(out, files[0])))), 4)
         self.assertEqual(json.load(open(os.path.join(s.dir, "session.json")))["sources"][0]["kind"], "serial")
+
+
+def line_server():
+    """A TCP server standing in for one serial line; returns (port, accepted-connection getter)."""
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    box = []
+    t = threading.Thread(target=lambda: box.append(srv.accept()[0]), daemon=True)
+    t.start()
+
+    def conn():
+        t.join(2)
+        return box[0]
+    return srv.getsockname()[1], conn
+
+
+class DirectCaptureTests(unittest.TestCase):
+    """--com: the PC's own COM ports read directly (socket:// stands in for COM ports)."""
+
+    def test_comspec(self):
+        c = session.ComSpec("COM3@115200")
+        self.assertEqual((c.tx, c.rx, c.baud, c.name), (None, "COM3", 115200, "COM3"))
+        c = session.ComSpec("COM3+COM4")
+        self.assertEqual((c.tx, c.rx, c.baud, c.name), ("COM3", "COM4", 9600, "COM3+COM4"))
+        c = session.ComSpec("socket://127.0.0.1:5000+socket://127.0.0.1:5001@19200")
+        self.assertEqual((c.tx, c.rx), ("socket://127.0.0.1:5000", "socket://127.0.0.1:5001"))
+        with self.assertRaises(SystemExit):
+            session.ComSpec("COM3@fast")
+
+    def test_listen_one_port(self):
+        port, conn = line_server()
+        s = session.Session(tempfile.mkdtemp(), "listen")
+        s.start()
+        s.add_serial_direct(session.ComSpec(f"socket://127.0.0.1:{port}@115200"), 5, 0, 0, False)
+        line = conn()
+        for _ in range(3):
+            line.sendall(REP)
+            time.sleep(0.05)
+        s.stop()
+        line.close()
+        files = session.list_captures(s.dir)
+        pk = list(read_packets(os.path.join(s.dir, files[0])))
+        self.assertEqual([(p.dir_label, p.data) for p in pk], [("RX", REP)] * 3)
+        src = json.load(open(os.path.join(s.dir, "session.json")))["sources"][0]
+        self.assertEqual((src["kind"], src["backend"]), ("serial", "listen"))
+
+    def test_y_cable_tap_two_ports_in_time_order(self):
+        tx_port, tx_conn = line_server()
+        rx_port, rx_conn = line_server()
+        s = session.Session(tempfile.mkdtemp(), "tap")
+        s.start()
+        spec = session.ComSpec(f"socket://127.0.0.1:{tx_port}+socket://127.0.0.1:{rx_port}@115200")
+        s.add_serial_direct(spec, 5, 0, 0, False)
+        tx, rx = tx_conn(), rx_conn()
+        for _ in range(3):
+            tx.sendall(REQ)          # what the app sent, heard on the TX-line port
+            time.sleep(0.02)
+            rx.sendall(REP)          # the device's answer, heard on the RX-line port
+            time.sleep(0.05)
+        s.stop()
+        tx.close(); rx.close()
+        pk = list(read_packets(os.path.join(s.dir, session.list_captures(s.dir)[0])))
+        self.assertEqual([p.dir_label for p in pk], ["TX", "RX"] * 3)
+        self.assertEqual([p.data for p in pk], [REQ, REP] * 3)
+        # learn works on a tap capture like on a bridge capture
+        rules = simulate.learn(os.path.join(s.dir, session.list_captures(s.dir)[0]))
+        self.assertEqual(len(rules["rules"]), 1)
+
+
+class OneFileTests(unittest.TestCase):
+    """--one-file: every source ends up in capture_all.pcapng, in time order."""
+
+    def test_merge_files_stdlib(self):
+        tmp = tempfile.mkdtemp()
+        a, b, out = (os.path.join(tmp, n) for n in ("a.pcapng", "b.pcapng", "o.pcapng"))
+        serial_capture(a)                      # t0 .. t0+0.41
+        tcp_capture(b)                         # t0 .. t0+0.11
+        self.assertEqual(merge_files([a, b], out), 15)
+        pk = list(read_packets(out))
+        self.assertEqual([p.ts for p in pk], sorted(p.ts for p in pk))
+        self.assertEqual({(p.linktype, p.if_name) for p in pk},
+                         {(LINKTYPE_USER0, "COM1"), (LINKTYPE_ETHERNET, "eth0")})
+        self.assertEqual([p.dir_label for p in pk if p.linktype == LINKTYPE_USER0], ["TX", "RX"] * 5)
+
+    def test_session_one_file_with_com_and_eth(self):
+        port, conn = line_server()
+        s = session.Session(tempfile.mkdtemp(), "one", one_file=True)
+        s.start()
+        s.add_serial_direct(session.ComSpec(f"socket://127.0.0.1:{port}@115200"), 5, 0, 0, False)
+        tcp_capture(os.path.join(s.dir, "eth_Ethernet_2.pcapng"), t0=time.time())  # as dumpcap would
+        line = conn()
+        line.sendall(REP)
+        time.sleep(0.1)
+        s.stop()
+        line.close()
+        self.assertEqual(session.list_captures(s.dir), ["capture_all.pcapng"])
+        pk = list(read_packets(os.path.join(s.dir, "capture_all.pcapng")))
+        self.assertEqual(len(pk), 6)
+        self.assertEqual({p.linktype for p in pk}, {LINKTYPE_USER0, LINKTYPE_ETHERNET})
+        meta = json.load(open(os.path.join(s.dir, "session.json")))
+        self.assertEqual(sorted(meta["merged_from"]), ["eth_Ethernet_2.pcapng",
+                                                       f"serial_socket_127.0.0.1_{port}_00001.pcapng"])
+
+
+class MultiSimulateTests(unittest.TestCase):
+    """simulate every recorded serial device of a session at once, one port each."""
+
+    def test_serial_targets(self):
+        self.assertEqual(simulate.serial_targets(["COM11,COM12@19200", "com11", "COM13"], 9600),
+                         [("COM11", 9600), ("COM12", 19200), ("COM13", 9600)])
+
+    def test_session_fleet_answers_each_port_with_its_own_device(self):
+        sdir = tempfile.mkdtemp()
+        other_req, other_rep = b"\x02\x01", b"\x02\x81\x07"
+        serial_capture(os.path.join(sdir, "serial_COM1.pcapng"))
+        with PcapngWriter(os.path.join(sdir, "serial_COM2.pcapng"),
+                          [Interface(LINKTYPE_USER0, name="COM2")]) as w:
+            w.write(0, 1_700_000_000.0, other_req, DIR_OUTBOUND)
+            w.write(0, 1_700_000_000.01, other_rep, DIR_INBOUND)
+        json.dump({"name": "s", "started": 1_700_000_000.0, "sources": [
+            {"kind": "serial", "dev": "COM1", "baud": 115200},
+            {"kind": "serial", "dev": "COM2", "baud": 115200}]},
+            open(os.path.join(sdir, "session.json"), "w"))
+        devs = simulate.learn_session(sdir)
+        self.assertEqual(sorted(devs), ["COM1", "COM2"])
+        self.assertEqual(devs["COM2"]["baud"], 115200)
+
+        apps = {name: line_server() for name in devs}      # the application side of each port
+        fleet = simulate.Fleet(log=lambda m: None)
+        rec = os.path.join(sdir, "sim.pcapng")
+        for name, d in devs.items():
+            target = f"socket://127.0.0.1:{apps[name][0]}"
+            fleet.add(simulate.Device(d), "serial", target, d["baud"], 5,
+                      simulate.record_path(rec, target, True))
+        fleet.start()
+        got = {}
+        for name, req, n in (("COM1", REQ, len(REP)), ("COM2", other_req, len(other_rep))):
+            c = apps[name][1]()
+            c.settimeout(2)
+            c.sendall(req)
+            buf = b""
+            while len(buf) < n:
+                buf += c.recv(100)
+            got[name] = buf
+            c.close()
+        fleet.stop()
+        self.assertEqual(got, {"COM1": REP, "COM2": other_rep})
+        self.assertEqual(fleet.stats["replied"], 2)
+        self.assertEqual(len([f for f in os.listdir(sdir) if f.startswith("sim_")]), 2)
+
+
+class InterfaceTests(unittest.TestCase):
+    DUMP = """1. \\Device\\NPF_{AAA} (Ethernet 2)
+2. \\Device\\NPF_{BBB} (Wi-Fi)
+3. \\Device\\NPF_Loopback (Adapter for loopback traffic capture)
+4. \\\\.\\USBPcap1 (USBPcap1)
+5. etwdump (Event Tracing for Windows (ETW) reader)
+"""
+
+    def test_all_expands_by_kind_and_names_files(self):
+        av = tools.parse_interfaces(self.DUMP)
+        self.assertEqual([k for _n, _l, k in av], ["eth", "eth", "eth", "usb", "other"])
+        eth = tools.resolve_ifaces(["all"], "eth", av)
+        self.assertEqual([f for _n, f in eth], ["Ethernet 2", "Wi-Fi"])
+        self.assertEqual(tools.resolve_ifaces(["all"], "usb", av), [("\\\\.\\USBPcap1", "USBPcap1")])
+        self.assertEqual(tools.resolve_ifaces(["5"], "eth", av), [("5", "5")])
+        with self.assertRaises(SystemExit):
+            tools.resolve_ifaces(["all"], "usb", av[:2])
+
+
+@unittest.skipUnless(sys.platform.startswith("win") and os.environ.get("BUSTAP_TEST_PORTABLE"),
+                     "set BUSTAP_TEST_PORTABLE=1 on Windows (copies ~80 MB of Python)")
+class PortableBuildTest(unittest.TestCase):
+    def test_package_runs_without_installed_python(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out = tempfile.mkdtemp()
+        subprocess.run([sys.executable, os.path.join(root, "tools", "build_portable.py"), "--out", out,
+                        "--no-wireshark", "--no-zip"], check=True, capture_output=True)
+        pkg = os.path.join(out, "BusTap-portable")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        r = subprocess.run([os.path.join(pkg, "python", "python.exe"), "-s", "-c",
+                            "import bustap, serial, tkinter; print(bustap.__file__)"],
+                           cwd=tempfile.gettempdir(), env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.strip().startswith(pkg))
+        for f in ("run.bat", "gui.bat", "install_prereqs.bat", "PORTABLE.txt"):
+            self.assertTrue(os.path.isfile(os.path.join(pkg, f)), f)
 
 
 class GuiSmokeTest(unittest.TestCase):

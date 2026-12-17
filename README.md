@@ -14,6 +14,18 @@ One offline CLI to **connect, capture, partition, replay, export and simulate** 
 
 No internet on the target? Run `tools\fetch_offline.bat` on a connected PC and copy `offline\` across.
 
+## Portable package (no Python on the target)
+
+```bat
+.venv\Scripts\python tools\build_portable.py        :: -> dist\BusTap-portable\ and dist\BusTap-portable.zip
+```
+
+The folder carries its own Python (with tkinter), pyserial, BusTap, a copy of the installed Wireshark
+(dumpcap/tshark/mergecap/extcap; `--wireshark DIR` or `--no-wireshark`), `tools\hub4com` if present, and every
+installer found in `offline\` under `prereqs\`. Unzip anywhere and use `gui.bat` / `run.bat`. Drivers can't be
+portable: run `install_prereqs.bat` once as administrator for Npcap (Ethernet), USBPcap (USB) and com0com
+(bridge mode). Direct COM capture needs no driver.
+
 ## GUI
 
 Double-click **`gui.bat`** (or `bustap gui`). Run as administrator for the Connect tab and USB capture.
@@ -44,6 +56,10 @@ bustap connect ip --nic "Ethernet 2" --ip 192.168.0.11/24
 bustap capture --name buyoff --eth "Ethernet 2" --usb \\.\USBPcap1 ^
                --serial COM11:COM1@115200 --rotate-sec 300
 
+:: capture straight from this PC's own ports (no com0com)
+bustap capture --eth all --usb all --com COM3@115200       :: every NIC, every USB root hub, listen on COM3
+bustap capture --com COM3+COM4@9600                        :: Y-cable tap: COM3 hears TX, COM4 hears RX
+
 :: partition
 bustap mark sessions\buyoff_20261113-150000 "homing done"
 bustap slice sessions\buyoff_20261113-150000 --from "homing done" --to +600
@@ -60,6 +76,11 @@ bustap replay tcp sessions\...\eth_Ethernet_2_00001.pcapng --server-port 502 --t
 bustap simulate --learn sessions\...\serial_COM1_00001.pcapng --serial COM11 --baud 115200
 bustap simulate --rules examples\rules.example.json --listen 192.168.0.11:502
 bustap simulate --handler examples\handler_example.py --connect 127.0.0.1:5555   :: VirtualBox UART
+
+:: simulate many ports at once
+bustap simulate --rules examples\rules.example.json --serial all --baud 9600   :: every COM port on the PC
+bustap simulate --rules r.json --serial COM11,COM12@19200 --listen 0.0.0.0:502
+bustap simulate --session sessions\buyoff_20261113-150000 --map COM1=COM11   :: every recorded serial device
 ```
 
 ## How serial is captured
@@ -68,6 +89,14 @@ bustap simulate --handler examples\handler_example.py --connect 127.0.0.1:5555  
 App ── COM10 ⇄ com0com ⇄ COM11 ── BusTap bridge ── COM1 ── device
                                      └─ serial_COM1_*.pcapng (TX/RX frames)
 ```
+
+Three ways to get serial traffic:
+
+| Option | Wiring | Notes |
+| --- | --- | --- |
+| `--com PORT@baud` | BusTap opens the PC's COM port and listens | nothing else may open that port; frames are RX |
+| `--com TX+RX@baud` | Y-cable / RS232 tap into two COM ports | passive, both directions, no driver |
+| `--serial APP:DEV@baud` | com0com bridge (below) | app keeps running on the PC, BusTap forwards |
 
 `--serial APP_PORT:DEVICE_PORT@baud`: APP_PORT is the com0com end the app does **not** open. A frame ends after `--gap-ms` of silence (default 3.5 character times). Frames are link type USER0 (147) with direction in `epb_flags`; in Wireshark filter `frame.packet_flags_direction == 2` for TX, and map USER0 to a dissector (e.g. `mbrtu`) under *Preferences → Protocols → DLT_USER*.
 
