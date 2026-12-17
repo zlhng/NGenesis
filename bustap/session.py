@@ -72,6 +72,8 @@ class Session:
         self.meta = {"name": name, "dir": self.dir, "started": None, "stopped": None,
                      "sources": [], "files": [], "tool": "bustap"}
         self.procs: List[subprocess.Popen] = []
+        self.feeders: List[subprocess.Popen] = []      # USBPcapCMD processes piping into dumpcap
+        self._tshark_usb: Optional[List[str]] = None
         self.serial_objs: list = []
         self.writers: List[RotatingWriter] = []
         self._lock = threading.Lock()
@@ -80,11 +82,18 @@ class Session:
     def add_dumpcap(self, iface: str, kind: str, rotate_sec: int, rotate_mb: int,
                     label: Optional[str] = None) -> None:
         """label: friendly adapter name (e.g. 'Ethernet 2') used for the file name."""
+        feeder = None
         if kind == "usb":
-            exe = tools.find("tshark") or tools.need("dumpcap")   # tshark runs the USBPcap extcap
             if not tools.is_admin():
                 self.log("warning: USB capture needs administrator rights; "
                          "run as administrator or this USB source records nothing")
+            if self._tshark_usb is None:
+                self._tshark_usb = tools.tshark_usb_interfaces()
+            if iface in self._tshark_usb:
+                exe = tools.need("tshark")                       # tshark runs the USBPcap extcap
+            else:   # Wireshark lacks the extcap: USBPcapCMD -> pcap stream -> dumpcap -> pcapng
+                exe = tools.need("dumpcap")
+                feeder = [tools.need("USBPcapCMD"), "-d", iface, "-o", "-", "-A"]
         else:
             exe = tools.need("dumpcap")
         stem = f"{kind}_{_safe(label or iface)}"
@@ -94,7 +103,7 @@ class Session:
         while os.path.basename(out) in taken:
             n += 1
             out = os.path.join(self.dir, f"{stem}_{n}.pcapng")
-        args = [exe, "-i", iface, "-w", out, "-q"]
+        args = [exe, "-i", "-" if feeder else iface, "-w", out, "-q"]
         if rotate_sec:
             args += ["-b", f"duration:{rotate_sec}"]
         if rotate_mb:
@@ -102,9 +111,19 @@ class Session:
         if os.path.basename(exe).lower().startswith("tshark"):
             args.insert(1, "-Q")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if tools.IS_WIN else 0
-        p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        stdin = None
+        if feeder:
+            f = subprocess.Popen(feeder, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 creationflags=flags)
+            self.feeders.append(f)
+            stdin = f.stdout
+        p = subprocess.Popen(args, stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                              creationflags=flags)
+        if stdin:
+            stdin.close()          # dumpcap owns the pipe now; it sees EOF when the feeder ends
         self.procs.append(p)
+        if feeder:
+            args = feeder + ["|"] + args
         self.meta["sources"].append({"kind": kind, "iface": iface, "label": label or iface,
                                      "cmd": args})
 
@@ -193,6 +212,16 @@ class Session:
             s.stop()
         for w in self.writers:
             w.close()
+        for f in self.feeders:     # end the USB streams first so dumpcap closes its files itself
+            if f.poll() is None:
+                f.terminate()
+        for f in self.feeders:
+            try:
+                f.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                f.kill()
+        if self.feeders:
+            time.sleep(0.3)
         for p in self.procs:
             if p.poll() is None:
                 p.terminate()

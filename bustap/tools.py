@@ -100,7 +100,31 @@ def list_capture_interfaces() -> List[tuple]:
     exe = find("tshark") or find("dumpcap")
     if not exe:
         return []
-    return parse_interfaces(run([exe, "-D"], check=False).stdout)
+    found = parse_interfaces(run([exe, "-D"], check=False).stdout)
+    if not any(k == "usb" for _n, _l, k in found):
+        found += usbpcap_interfaces()      # Wireshark has no USBPcap extcap: ask USBPcapCMD
+    return found
+
+
+def usbpcap_interfaces() -> List[tuple]:
+    """USB root hubs straight from USBPcapCMD, whatever Wireshark's extcap folder holds."""
+    exe = find("USBPcapCMD")
+    if not exe:
+        return []
+    try:
+        out = run([exe, "--extcap-interfaces"], check=False).stdout
+    except OSError:
+        return []
+    return [(v, f"{d}   [{v}]", "usb")
+            for v, d in re.findall(r"interface \{value=([^}]*)\}\{display=([^}]*)\}", out)]
+
+
+def tshark_usb_interfaces() -> List[str]:
+    """USB interfaces tshark itself can capture (needs USBPcapCMD in Wireshark's extcap)."""
+    exe = find("tshark")
+    if not exe:
+        return []
+    return [n for n, _l, k in parse_interfaces(run([exe, "-D"], check=False).stdout) if k == "usb"]
 
 
 _EXTCAP = ("ciscodump", "dpauxmon", "etwdump", "randpkt", "sdjournal", "sshdump", "udpdump",
