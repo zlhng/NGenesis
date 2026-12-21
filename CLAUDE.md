@@ -38,7 +38,9 @@ Spec: https://claude.ai/artifact/9kVL3yhbnDUmMSaTJGVaqV · Whiteboard: https://c
 
 ## Dev workflow
 - Run: `run.bat <command>` (Windows) or `PYTHONPATH=. python -m bustap <command>`. GUI: `gui.bat` or `bustap gui`.
-  Both .bat files use `.venv` when it exists.
+  Both .bat files find Python through `tools\findpy.bat`: `.venv` only while the Python it was made from exists
+  for the current user, else `py -3`, `%LOCALAPPDATA%\Programs\Python\Python3*`, then PATH. Never hard-code a
+  user's Python path; call Windows tools in .bat files by `%SystemRoot%\System32\…` (PATH may lack System32).
 - Test: `python -m unittest discover -s tests -v` — must pass before every commit (GUI test needs a display:
   `xvfb-run` on Linux, skipped otherwise; the portable build test runs only with `BUSTAP_TEST_PORTABLE=1`). Never touch Tk widgets from a worker thread; use `App.ui()`. Tests use pyserial
   `socket://` URLs and local TCP instead of hardware; add a test the same way for every new feature.
