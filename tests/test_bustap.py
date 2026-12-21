@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import shutil
 import unittest
 from unittest import mock
 
@@ -378,6 +379,64 @@ class MultiSimulateTests(unittest.TestCase):
         self.assertEqual(got, {"COM1": REP, "COM2": other_rep})
         self.assertEqual(fleet.stats["replied"], 2)
         self.assertEqual(len([f for f in os.listdir(sdir) if f.startswith("sim_")]), 2)
+
+
+@unittest.skipUnless(sys.platform.startswith("win"), "the setup scripts are Windows PowerShell")
+class SetupScriptTests(unittest.TestCase):
+    """tools\\setup\\install.ps1 / uninstall.ps1 on a tiny fake package: install, upgrade keeps
+    sessions, uninstall removes program + shortcuts. Temp Start menu, no registry."""
+    SETUP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "setup")
+    PS = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0",
+                      "powershell.exe")
+
+    def ps(self, script, *args):
+        r = subprocess.run([self.PS, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *args],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def fake_zip(self, d, version):
+        import zipfile
+        z = os.path.join(d, f"pkg{version}.zip")
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("BusTap-portable/bustap/__init__.py", f'__version__ = "{version}"\n')
+            zf.writestr("BusTap-portable/python/python.exe", "")
+            zf.writestr("BusTap-portable/python/pythonw.exe", "")
+        return z
+
+    def test_install_upgrade_uninstall(self):
+        with tempfile.TemporaryDirectory() as d:
+            target, menu = os.path.join(d, "BusTap"), os.path.join(d, "menu")
+            install = os.path.join(self.SETUP, "install.ps1")
+            data = os.path.join(d, "Documents", "BusTap")
+            common = ["-Target", target, "-StartMenu", menu, "-Data", data, "-Quiet", "-NoRegister"]
+            self.assertIn("installed", self.ps(install, *common, "-Zip", self.fake_zip(d, "1.0")))
+            for f in ("bustap.bat", "uninstall.ps1", "install.json"):
+                self.assertTrue(os.path.isfile(os.path.join(target, f)), f)
+            self.assertEqual(sorted(os.listdir(menu)), ["BusTap (administrator).lnk", "BusTap command prompt.lnk",
+                                                        "BusTap.lnk", "Uninstall BusTap.lnk"])
+            with open(os.path.join(menu, "BusTap (administrator).lnk"), "rb") as fh:
+                self.assertTrue(fh.read()[0x15] & 0x20, "run-as-admin flag")
+            os.makedirs(os.path.join(target, "sessions", "s1"))
+            self.assertIn("updated", self.ps(install, *common, "-Zip", self.fake_zip(d, "2.0")))
+            self.assertTrue(os.path.isdir(os.path.join(target, "sessions", "s1")), "upgrade kept sessions")
+            with open(os.path.join(target, "install.json")) as fh:
+                self.assertEqual(json.load(fh)["version"], "2.0")
+            # a non-BusTap folder is never wiped: setup installs into a BusTap subfolder instead
+            other = os.path.join(d, "other")
+            os.makedirs(other)
+            open(os.path.join(other, "keep.txt"), "w").close()
+            self.ps(install, "-Target", other, "-StartMenu", os.path.join(d, "menu2"), "-Data", data,
+                    "-Quiet", "-NoRegister", "-Zip", self.fake_zip(d, "3.0"))
+            self.assertTrue(os.path.isfile(os.path.join(other, "keep.txt")))
+            self.assertTrue(os.path.isfile(os.path.join(other, "BusTap", "bustap", "__init__.py")))
+            # uninstall removes program + shortcuts and moves leftover sessions to the data folder
+            self.ps(os.path.join(target, "uninstall.ps1"), "-Quiet")
+            self.assertFalse(os.path.exists(target))
+            self.assertFalse(os.path.exists(menu))
+            moved = [n for n in os.listdir(data) if n.startswith("sessions-from-program-folder-")]
+            self.assertEqual(len(moved), 1)
+            self.assertTrue(os.path.isdir(os.path.join(data, moved[0], "s1")))
 
 
 class CaptureProblemTests(unittest.TestCase):

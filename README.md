@@ -17,8 +17,15 @@ No internet on the target? Run `tools\fetch_offline.bat` on a connected PC and c
 ## Portable package (no Python on the target)
 
 ```bat
-.venv\Scripts\python tools\build_portable.py        :: -> dist\BusTap-portable\ and dist\BusTap-portable.zip
+.venv\Scripts\python tools\build_portable.py        :: -> dist\BusTap-portable\, .zip and BusTap-setup.exe
 ```
+
+**`BusTap-setup.exe`** is the one file to hand out. Double-click it on the target PC: it asks for a folder
+(default `%LOCALAPPDATA%\Programs\BusTap`, no administrator rights), unpacks there and adds Start menu
+shortcuts (BusTap, BusTap (administrator) for USB capture, BusTap command prompt, Uninstall BusTap) plus an
+*Apps & features* entry. Captures are saved in `Documents\BusTap\sessions`; upgrading (run a newer setup) and
+uninstalling never touch them. `BusTap-setup.exe /Q` installs quietly with the defaults. The zip works too:
+unzip anywhere and use `gui.bat` / `run.bat`.
 
 The folder carries its own Python (with tkinter), pyserial, BusTap, a copy of the installed Wireshark
 (dumpcap/tshark/mergecap/extcap; `--wireshark DIR` or `--no-wireshark`), `tools\hub4com` if present, and every

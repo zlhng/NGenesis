@@ -34,7 +34,8 @@ Spec: https://claude.ai/artifact/9kVL3yhbnDUmMSaTJGVaqV · Whiteboard: https://c
 | `bustap/simulate.py` | rules, learn-from-capture/session, Python handler, serial/TCP transports, `Fleet` (many ports) |
 | `bustap/connect.py` | setupc, VBoxManage, netsh wrappers |
 | `bustap/tools.py` | binary discovery (incl. portable `wireshark\`), interface listing/`all`, services, admin check |
-| `tools/build_portable.py` | builds `dist\BusTap-portable` (own Python+tkinter, pyserial, Wireshark copy, `offline\` installers) |
+| `tools/build_portable.py` | builds `dist\BusTap-portable` (own Python+tkinter, pyserial, Wireshark copy, `offline\` installers), its zip, and `BusTap-setup.exe` (IExpress) |
+| `tools/setup/` | `install.ps1` / `uninstall.ps1` run by BusTap-setup.exe: per-user, no admin, data in `Documents\BusTap`. Keep them ASCII (PS 5.1) |
 
 ## Dev workflow
 - Run: `run.bat <command>` (Windows) or `PYTHONPATH=. python -m bustap <command>`. GUI: `gui.bat` or `bustap gui`.

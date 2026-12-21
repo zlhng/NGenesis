@@ -1,6 +1,11 @@
 """Build a portable BusTap folder (and zip) that runs on a machine PC with nothing installed.
 
-    python tools\\build_portable.py [--out dist] [--wireshark DIR | --no-wireshark] [--no-zip]
+    python tools\\build_portable.py [--out dist] [--wireshark DIR | --no-wireshark] [--no-zip | --no-setup]
+    python tools\\build_portable.py --setup-only      re-make BusTap-setup.exe from the existing zip
+
+Writes dist\\BusTap-portable\\ (folder), BusTap-portable.zip, and BusTap-setup.exe: one file that
+installs for the current user (no admin), with Start menu shortcuts and an uninstaller
+(tools\\setup\\*.ps1, packed by Windows' own IExpress).
 
 The package holds:
   python\\      a trimmed copy of the Python running this script (stdlib + tkinter + pyserial)
@@ -217,18 +222,99 @@ def build(out: str, wireshark: str | None, python_dir: str, make_zip: bool) -> s
     return pkg
 
 
+SETUP_FILES = ("install.bat", "install.ps1", "uninstall.ps1")
+SED = """[Version]
+Class=IEXPRESS
+SEDVersion=3
+[Options]
+PackagePurpose=InstallApp
+ShowInstallProgramWindow=1
+HideExtractAnimation=0
+UseLongFileName=1
+InsideCompressed=0
+CAB_FixedSize=0
+CAB_ResvCodeSigning=0
+RebootMode=N
+InstallPrompt=%InstallPrompt%
+DisplayLicense=%DisplayLicense%
+FinishMessage=%FinishMessage%
+TargetName=%TargetName%
+FriendlyName=%FriendlyName%
+AppLaunched=%AppLaunched%
+PostInstallCmd=%PostInstallCmd%
+AdminQuietInstCmd=%AdminQuietInstCmd%
+UserQuietInstCmd=%UserQuietInstCmd%
+SourceFiles=SourceFiles
+[Strings]
+InstallPrompt=
+DisplayLicense=
+FinishMessage=
+TargetName={target}
+FriendlyName=BusTap setup
+AppLaunched=cmd /c install.bat
+PostInstallCmd=<None>
+AdminQuietInstCmd=cmd /c install.bat -Quiet
+UserQuietInstCmd=cmd /c install.bat -Quiet
+{file_strings}
+[SourceFiles]
+SourceFiles0={stage}\\
+[SourceFiles0]
+{file_list}
+"""
+
+
+def make_setup(zip_path: str, out_dir: str) -> str:
+    """One BusTap-setup.exe (IExpress, built into Windows): the zip + tools\\setup\\ scripts.
+    IExpress keeps no subfolders, so the zip travels whole and install.ps1 unpacks it."""
+    import subprocess
+    iexpress = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "iexpress.exe")
+    if not os.path.isfile(iexpress):
+        raise SystemExit("error: iexpress.exe not found (it ships with Windows)")
+    stage = os.path.join(out_dir, "setup-stage")
+    if os.path.exists(stage):
+        shutil.rmtree(stage)
+    os.makedirs(stage)
+    names = [os.path.basename(zip_path)] + list(SETUP_FILES)
+    shutil.copy2(zip_path, stage)
+    for f in SETUP_FILES:
+        shutil.copy2(os.path.join(ROOT, "tools", "setup", f), stage)
+    exe = os.path.join(out_dir, "BusTap-setup.exe")
+    if os.path.exists(exe):
+        os.remove(exe)
+    sed = os.path.join(stage, "bustap.sed")
+    with open(sed, "w", newline="\r\n") as fh:
+        fh.write(SED.format(target=exe, stage=stage,
+                            file_strings="\n".join(f'FILE{i}="{n}"' for i, n in enumerate(names)),
+                            file_list="\n".join(f"%FILE{i}%=" for i in range(len(names)))))
+    subprocess.run([iexpress, "/N", "/Q", sed], check=False)
+    if not os.path.isfile(exe):
+        raise SystemExit(f"error: IExpress did not write {exe}")
+    shutil.rmtree(stage, ignore_errors=True)
+    print(f"setup    -> {exe}")
+    return exe
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
     ap.add_argument("--wireshark", help="Wireshark folder to bundle (default: Program Files\\Wireshark if installed)")
     ap.add_argument("--no-wireshark", action="store_true")
     ap.add_argument("--python", default=sys.base_prefix, help="Python install to copy (default: this one)")
-    ap.add_argument("--no-zip", action="store_true")
+    ap.add_argument("--no-zip", action="store_true", help="folder only (implies --no-setup)")
+    ap.add_argument("--no-setup", action="store_true", help="skip BusTap-setup.exe")
+    ap.add_argument("--setup-only", action="store_true", help="only rebuild BusTap-setup.exe from the existing zip")
     a = ap.parse_args(argv)
     if not sys.platform.startswith("win"):
         raise SystemExit("error: the portable package is for Windows; build it on Windows")
-    ws = None if a.no_wireshark else find_wireshark(a.wireshark)
-    build(a.out, ws, a.python, not a.no_zip)
+    out = os.path.abspath(a.out)
+    if not a.setup_only:
+        ws = None if a.no_wireshark else find_wireshark(a.wireshark)
+        build(out, ws, a.python, not a.no_zip)
+    if a.setup_only or not (a.no_zip or a.no_setup):
+        z = os.path.join(out, NAME + ".zip")
+        if not os.path.isfile(z):
+            raise SystemExit(f"error: {z} not found; build the package first")
+        make_setup(z, out)
 
 
 if __name__ == "__main__":
