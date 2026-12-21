@@ -1,5 +1,6 @@
 """End-to-end tests that need no hardware: pyserial socket:// ports and local TCP stand in
 for COM ports and devices. Run: python -m unittest discover -s tests -v"""
+import datetime as dt
 import json
 import os
 import socket
@@ -438,6 +439,95 @@ class SetupScriptTests(unittest.TestCase):
             moved = [n for n in os.listdir(data) if n.startswith("sessions-from-program-folder-")]
             self.assertEqual(len(moved), 1)
             self.assertTrue(os.path.isdir(os.path.join(data, moved[0], "s1")))
+
+
+def _event_xml(log, record, when, level, provider, eid, message, data=None):
+    d = "".join(f"<Data Name='{k}'>{v}</Data>" for k, v in (data or {}).items())
+    return (f"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+            f"<Provider Name='{provider}'/><EventID Qualifiers='0'>{eid}</EventID><Level>{level}</Level>"
+            f"<TimeCreated SystemTime='{when}'/><EventRecordID>{record}</EventRecordID>"
+            f"<Channel>{log}</Channel><Computer>PC1</Computer></System><EventData>{d}</EventData>"
+            f"<RenderingInfo Culture='en-US'><Message>{message}</Message></RenderingInfo></Event>")
+
+
+class EventTests(unittest.TestCase):
+    """Windows events: parse wevtutil XML, poll only new records, record them in a session."""
+
+    def test_parse_logs_and_events(self):
+        from bustap import winevent
+        self.assertEqual(winevent.parse_logs(["default,pnp", "system"]),
+                         ["System", "Application", "Microsoft-Windows-Kernel-PnP/Configuration"])
+        xml = "<Events>" + _event_xml("System", 7, "2026-12-21T10:19:34.6679625Z", 2, "Service Control Manager",
+                                      7000, "The X service failed&#13;&#10; to start.", {"param1": "X"}) + "</Events>"
+        [e] = winevent.parse_events(xml)
+        self.assertEqual((e["log"], e["record"], e["level_name"], e["event_id"]),
+                         ("System", 7, "ERROR", 7000))
+        self.assertEqual(e["message"], "The X service failed to start.")
+        self.assertAlmostEqual(e["ts"], dt.datetime(2026, 12, 21, 10, 19, 34, 667962,
+                                                    tzinfo=dt.timezone.utc).timestamp(), places=5)
+        self.assertEqual(e["data"], {"param1": "X"})
+        self.assertEqual(winevent.parse_events(""), [])
+
+    def test_session_records_new_events_only(self):
+        from bustap import winevent
+        from bustap.simulate import learn_session
+        now = time.time()
+        iso = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        new = {"System": [_event_xml("System", 101, iso(now + 0.2), 2, "Disk", 51, "disk error")],
+               "Application": [_event_xml("Application", 51, iso(now + 0.1), 4, "MyApp", 1, "started")]}
+        served = set()
+
+        def fake(args):
+            if args[0] == "gl":
+                return "enabled: true\n"
+            log = args[1]
+            if "/rd:true" in args:      # newest record when the capture starts: 100 / 50
+                return "<Events>" + _event_xml(log, 100 if log == "System" else 50, iso(now - 60), 4,
+                                               "Old", 1, "old") + "</Events>"
+            if log in served:
+                return "<Events></Events>"
+            served.add(log)
+            return "<Events>" + "".join(new[log]) + "</Events>"
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(winevent, "wevtutil", side_effect=fake):
+            s = session.Session(d, "ev", log=lambda m: None, one_file=True)
+            s.start()
+            s.add_events(["System", "Application"], 0, 0, echo=False, interval=0.05)
+            time.sleep(0.4)
+            s.stop()
+            self.assertEqual(s.meta["files"], ["capture_all.pcapng"])
+            path = os.path.join(s.dir, "capture_all.pcapng")
+            pkts = list(read_packets(path))
+            self.assertEqual([p.data.decode().split(": ", 1)[1] for p in pkts], ["started", "disk error"])
+            self.assertEqual({p.linktype for p in pkts}, {148})
+            self.assertEqual(pkts[1].comment, "ERROR Disk 51")
+            self.assertEqual(sorted(i.name for i in read_interfaces(path)),
+                             ["winevent:Application", "winevent:System"])
+            with open(os.path.join(s.dir, "events.jsonl"), encoding="utf-8") as fh:
+                self.assertEqual([json.loads(x)["record"] for x in fh], [51, 101])
+            self.assertEqual(learn_session(s.dir), {})          # events are never serial traffic
+
+    def test_missing_and_denied_logs_are_skipped(self):
+        from bustap import winevent
+
+        def fake(args):
+            if args[1] == "Nope":
+                raise winevent.EventLogError(15007, "channel not found")
+            if args[0] == "qe":
+                raise winevent.EventLogError(5, "Access is denied.")
+            return "enabled: true\n"
+        msgs = []
+        with mock.patch.object(winevent, "wevtutil", side_effect=fake):
+            w = winevent.EventWatcher(["Nope", "Security"], lambda e: None, msgs.append).open()
+        self.assertEqual(w.active, [])
+        self.assertTrue(any("does not exist" in m for m in msgs))
+        self.assertTrue(any("administrator" in m for m in msgs))
+
+    @unittest.skipUnless(sys.platform.startswith("win"), "wevtutil is Windows")
+    def test_real_system_log_readable(self):
+        from bustap import winevent
+        self.assertEqual(winevent.log_state("System"), "enabled")
+        self.assertGreater(winevent.latest_record("System"), 0)
 
 
 class ComListTests(unittest.TestCase):

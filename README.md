@@ -111,12 +111,38 @@ Three ways to get serial traffic:
 
 Need RTS/CTS/DTR passed through? Use `--serial-backend hub4com --hub-mon CNCB1=COM21,CNCB2=COM22`.
 
+## Windows events next to the traffic
+
+```bat
+run.bat capture --eth all --com COM3@115200 --events System,Application,pnp --one-file
+```
+
+`--events` (GUI: Capture tab → **Windows events**) reads event logs with Windows' own `wevtutil`, read-only,
+about once a second, and records every event that happens during the capture at its own Windows timestamp:
+so a USB unplug, a driver error or a NIC link drop sits at the exact point in the traffic where it happened.
+
+| Log | Shows |
+| --- | --- |
+| `System` | driver errors, NIC link up/down, service starts and stops |
+| `Application` | application crashes and errors |
+| `pnp` (Kernel-PnP/Configuration) | devices added / removed (USB, COM adapters) |
+| `usb` (DriverFrameworks-UserMode/Operational) | USB device connects; **off in Windows by default**, BusTap tells you how to turn it on |
+| `Security` | needs administrator |
+| any other log name | e.g. `"Windows PowerShell"` |
+| `default` | System + Application |
+
+Each event is one packet on link type USER1 (148), one interface per log (`winevent:System`), holding a text line
+(`time LEVEL [log] source id: message`) plus a packet comment (`ERROR Service Control Manager 7000`) that Wireshark
+can show as a column (right-click *Packet comments* → Apply as Column). `events.jsonl` holds every field for
+scripts, and CSV/JSON export shows events as text. Replay, simulate and learn ignore events (they read USER0 only).
+
 ## Session folder
 
 ```
 sessions/<name>_<YYYYmmdd-HHMMSS>/
   session.json  markers.jsonl
-  eth_*.pcapng  usb_*.pcapng  serial_*.pcapng
+  eth_*.pcapng  usb_*.pcapng  serial_*.pcapng  events_*.pcapng  events.jsonl
+  capture_all.pcapng            (instead of the parts, with --one-file)
   slices/  split/  exports/
 ```
 

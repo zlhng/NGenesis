@@ -131,8 +131,8 @@ def cmd_connect(a) -> int:
 
 def cmd_capture(a) -> int:
     from .session import ComSpec, Session, SerialSpec
-    if not (a.eth or a.usb or a.serial or a.com):
-        raise SystemExit("error: give at least one --eth, --usb, --com or --serial source")
+    if not (a.eth or a.usb or a.serial or a.com or a.events):
+        raise SystemExit("error: give at least one --eth, --usb, --com, --serial or --events source")
     eth = tools.resolve_ifaces(a.eth or [], "eth")
     usb = tools.resolve_ifaces(a.usb or [], "usb")
     coms = [ComSpec(c) for c in a.com or []]
@@ -155,6 +155,9 @@ def cmd_capture(a) -> int:
                 s.add_serial_hub4com(sp, a.hub_mon, a.gap_ms, a.rotate_sec, a.rotate_mb, not a.quiet)
             else:
                 s.add_serial_bridge(sp, a.gap_ms, a.rotate_sec, a.rotate_mb, not a.quiet)
+        if a.events:
+            from .winevent import parse_logs
+            s.add_events(parse_logs(a.events), a.rotate_sec, a.rotate_mb, not a.quiet)
         s.save()
     except BaseException:
         s.stop()
@@ -357,11 +360,15 @@ def build_parser() -> argparse.ArgumentParser:
                      help="direct COM capture, no com0com: PORT@baud (listen, frames are RX) "
                           "or TXPORT+RXPORT@baud (two-port Y-cable tap)")
     cap.add_argument("--serial", action="append", help="APP_PORT:DEVICE_PORT@baud, e.g. CNCB0:COM1@115200")
+    cap.add_argument("--events", action="append", metavar="LOGS",
+                     help="Windows event logs, comma list: System, Application, pnp (devices added/"
+                          "removed), usb (USB connects; off in Windows by default), any log name, "
+                          "or 'default' (System,Application). Read-only; Security needs admin")
     cap.add_argument("--serial-backend", choices=["bridge", "hub4com"], default="bridge")
     cap.add_argument("--hub-mon", help="hub4com monitors TXHUB=TXREAD,RXHUB=RXREAD")
     cap.add_argument("--gap-ms", type=float, help="serial frame gap (default 3.5 char times)")
     cap.add_argument("--one-file", action="store_true",
-                     help="put every source (Ethernet, USB, COM) into one capture_all.pcapng")
+                     help="put every source (Ethernet, USB, COM, events) into one capture_all.pcapng")
     cap.add_argument("--rotate-sec", type=int, default=0)
     cap.add_argument("--rotate-mb", type=int, default=0)
     cap.add_argument("--duration", type=float, default=0, help="stop after N seconds")

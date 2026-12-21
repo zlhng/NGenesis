@@ -14,6 +14,7 @@ from typing import BinaryIO, Iterator, List, Optional
 LINKTYPE_NULL = 0
 LINKTYPE_ETHERNET = 1
 LINKTYPE_USER0 = 147          # BusTap serial frames
+LINKTYPE_USER1 = 148          # BusTap Windows events (one text line per event)
 LINKTYPE_USBPCAP = 249
 
 DIR_UNKNOWN = 0
@@ -155,12 +156,13 @@ class RotatingWriter:
         self._opened_at = time.time()
         self.files.append(path)
 
-    def write(self, iface: int, ts: float, data: bytes, direction: int = DIR_UNKNOWN) -> None:
+    def write(self, iface: int, ts: float, data: bytes, direction: int = DIR_UNKNOWN,
+              comment: str = "") -> None:
         if (self.rotate_sec and ts - self._opened_at >= self.rotate_sec) or \
            (self.rotate_bytes and self._w.bytes_written >= self.rotate_bytes):
             self._open()
             self._opened_at = ts
-        self._w.write(iface, ts, data, direction)
+        self._w.write(iface, ts, data, direction, comment=comment)
         self._w.flush()
 
     def close(self) -> None:

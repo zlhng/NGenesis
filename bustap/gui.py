@@ -336,6 +336,14 @@ class App(tk.Tk):
         ttk.Checkbutton(opt, text="Show serial frames live", variable=self.cap_echo).grid(row=1, column=4, columnspan=2, sticky="w", **PAD)
         self.cap_one = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text="Everything in one file (capture_all.pcapng)", variable=self.cap_one).grid(row=2, column=0, columnspan=4, sticky="w", **PAD)
+        self.cap_ev, self.cap_ev_echo = tk.BooleanVar(value=False), tk.BooleanVar(value=True)
+        self.cap_ev_logs = tk.StringVar(value="System,Application")
+        ttk.Checkbutton(opt, text="Windows events", variable=self.cap_ev).grid(row=3, column=0, sticky="w", **PAD)
+        ttk.Entry(opt, textvariable=self.cap_ev_logs, width=30).grid(row=3, column=1, columnspan=2, sticky="we", **PAD)
+        ttk.Checkbutton(opt, text="Show events live", variable=self.cap_ev_echo).grid(row=3, column=3, columnspan=2, sticky="w", **PAD)
+        ttk.Label(opt, foreground="gray", text="Logs, comma list: System, Application, pnp (devices added/removed), "
+                  "usb (USB connects; off in Windows by default), Security (admin), or any log name. "
+                  "Saved as events_*.pcapng + events.jsonl, read-only.").grid(row=4, column=0, columnspan=8, sticky="w", **PAD)
 
         run = ttk.Frame(f)
         run.pack(fill="x", **PAD)
@@ -408,8 +416,10 @@ class App(tk.Tk):
         from .session import ComSpec, SerialSpec, Session
         eth = [self._ifaces[i] for i in self.iface_list.curselection()]
         serials = [self.ser_tv.item(i, "values") for i in self.ser_tv.get_children()]
-        if not eth and not serials:
-            messagebox.showwarning("BusTap", "Pick at least one interface or add a serial tap.")
+        from .winevent import parse_logs
+        ev_logs = parse_logs([self.cap_ev_logs.get()]) if self.cap_ev.get() else []
+        if not eth and not serials and not ev_logs:
+            messagebox.showwarning("BusTap", "Pick at least one interface, add a serial tap, or tick Windows events.")
             return
         try:
             rsec, rmb = int(self.cap_rsec.get() or 0), int(self.cap_rmb.get() or 0)
@@ -439,6 +449,8 @@ class App(tk.Tk):
                     s.add_serial_hub4com(spec, self.cap_hubmon.get(), gap, rsec, rmb, self.cap_echo.get())
                 else:
                     s.add_serial_bridge(spec, gap, rsec, rmb, self.cap_echo.get())
+            if ev_logs:
+                s.add_events(ev_logs, rsec, rmb, self.cap_ev_echo.get())
             s.save()
         except BaseException as e:  # noqa: BLE001
             s.stop()

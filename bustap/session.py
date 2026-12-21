@@ -12,10 +12,11 @@ import threading
 import time
 from typing import List, Optional
 
-from . import tools
-from .pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_USER0, Interface,
+from . import tools, winevent
+from .pcapng import (DIR_INBOUND, DIR_OUTBOUND, LINKTYPE_USER0, LINKTYPE_USER1, Interface,
                      RotatingWriter, copy_window, merge_files, split_by_time)
 from .serialio import MonitorReader, SerialBridge, TimeOrder, default_gap_ms
+from .winevent import EventWatcher
 
 
 def _safe(s: str) -> str:
@@ -76,6 +77,7 @@ class Session:
         self._tshark_usb: Optional[List[str]] = None
         self.serial_objs: list = []
         self.writers: List[RotatingWriter] = []
+        self.closers: list = []                        # other open files (events.jsonl)
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ sources
@@ -198,6 +200,38 @@ class Session:
                                      "tx": spec.tx, "rx": spec.rx, "baud": spec.baud,
                                      "gap_ms": gap_ms or default_gap_ms(spec.baud)})
 
+    def add_events(self, logs: List[str], rotate_sec: int, rotate_mb: int, echo: bool,
+                   interval: float = 1.0) -> Optional[EventWatcher]:
+        """Windows event logs next to the bus traffic: events_*.pcapng (USER1, one interface per
+        log) + events.jsonl. Read-only; logs that are missing or need admin are skipped with a warning."""
+        watcher = EventWatcher(logs, lambda e: None, self.log, interval).open()
+        if not watcher.active:
+            self.log("warning: no readable event log; Windows events are not recorded")
+            return None
+        itfs = [Interface(LINKTYPE_USER1, name=f"winevent:{n}", description=f"Windows event log {n}")
+                for n in watcher.active]
+        index = {n.lower(): i for i, n in enumerate(watcher.active)}
+        w = RotatingWriter(os.path.join(self.dir, "events"), itfs, rotate_sec, rotate_mb * 1_000_000)
+        self.writers.append(w)
+        jsonl = open(os.path.join(self.dir, "events.jsonl"), "a", encoding="utf-8")
+        self.closers.append(jsonl)
+
+        def sink(e: dict) -> None:
+            i = index.get(e["log"].lower(), 0)
+            with self._lock:
+                w.write(i, e["ts"] or time.time(), winevent.line(e).encode("utf-8"),
+                        comment=winevent.summary(e))
+                jsonl.write(json.dumps(e, ensure_ascii=False) + "\n")
+                jsonl.flush()
+            if echo:
+                self.log(f"event {winevent.line(e)[:200]}")
+        watcher.sink = sink
+        watcher.start()
+        self.serial_objs.append(watcher)          # stopped (and drained) before writers close
+        self.meta["sources"].append({"kind": "events", "logs": watcher.active,
+                                     "file": "events_*.pcapng", "jsonl": "events.jsonl"})
+        return watcher
+
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
         self.meta["started"] = time.time()
@@ -212,6 +246,8 @@ class Session:
             s.stop()
         for w in self.writers:
             w.close()
+        for c in self.closers:
+            c.close()
         for f in self.feeders:     # end the USB streams first so dumpcap closes its files itself
             if f.poll() is None:
                 f.terminate()

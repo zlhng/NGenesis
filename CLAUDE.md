@@ -17,7 +17,8 @@ Spec: https://claude.ai/artifact/9kVL3yhbnDUmMSaTJGVaqV · Whiteboard: https://c
   or `BUSTAP_<NAME>` env override). Never hard-code paths elsewhere.
 - Output is always pcapng readable by Wireshark. Serial = LINKTYPE_USER0, direction in `epb_flags`
   (2 = TX app->device, 1 = RX device->app). Keep that contract: replay/simulate/learn depend on it.
-- Never break the session folder layout (`session.json`, `markers.jsonl`, `*.pcapng`, `slices/`, `split/`, `exports/`).
+  Windows events = LINKTYPE_USER1 (one text line per event, comment = summary), never USER0.
+- Never break the session folder layout (`session.json`, `markers.jsonl`, `*.pcapng`, `events.jsonl`, `slices/`, `split/`, `exports/`).
 - Commands that change the machine (`connect …`, `service start`) must stay explicit opt-in; never call them implicitly.
 
 ## Layout
@@ -32,6 +33,7 @@ Spec: https://claude.ai/artifact/9kVL3yhbnDUmMSaTJGVaqV · Whiteboard: https://c
 | `bustap/replay.py` | timed replay + reply comparison (serial, TCP) |
 | `bustap/export.py` | CSV/JSON/hex, tshark decode, mergecap |
 | `bustap/simulate.py` | rules, learn-from-capture/session, Python handler, serial/TCP transports, `Fleet` (many ports) |
+| `bustap/winevent.py` | Windows event logs via `wevtutil` (read-only): parse, `EventWatcher` polls new records |
 | `bustap/connect.py` | setupc, VBoxManage, netsh wrappers |
 | `bustap/tools.py` | binary discovery (incl. portable `wireshark\`), interface listing/`all`, services, admin check |
 | `tools/build_portable.py` | builds `dist\BusTap-portable` (own Python+tkinter, pyserial, Wireshark copy, `offline\` installers), its zip, and `BusTap-setup.exe` (IExpress) |

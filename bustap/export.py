@@ -9,7 +9,7 @@ from typing import List
 
 from . import tools
 from .netparse import parse
-from .pcapng import read_packets
+from .pcapng import LINKTYPE_USER1, read_packets
 
 FIELDS = ["no", "time", "epoch", "iface", "linktype", "dir", "len",
           "src", "sport", "dst", "dport", "proto", "hex", "ascii"]
@@ -25,6 +25,10 @@ def rows(path: str):
              "epoch": f"{p.ts:.6f}", "iface": p.if_name or p.iface, "linktype": p.linktype,
              "dir": p.dir_label, "len": len(p.data), "src": "", "sport": "", "dst": "",
              "dport": "", "proto": "", "hex": p.data.hex(" "), "ascii": _ascii(p.data)}
+        if p.linktype == LINKTYPE_USER1:          # Windows event: readable text, not hex dots
+            r.update(proto="winevent", ascii=p.data.decode("utf-8", errors="replace"))
+            yield r
+            continue
         seg = parse(p.linktype, p.data)
         if seg:
             r.update(src=seg.src, sport=seg.sport, dst=seg.dst, dport=seg.dport, proto=seg.proto,

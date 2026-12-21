@@ -27,6 +27,8 @@ TOOLS: Dict[str, tuple] = {
     "hub4com":    ("serial tap backend",   False, [os.path.join(_HERE, "tools", "hub4com"),
                                                    rf"{_PF86}\hub4com", rf"{_PF}\hub4com"]),
     "VBoxManage": ("VM serial setup",      False, [rf"{_PF}\Oracle\VirtualBox"]),
+    "wevtutil":   ("Windows event capture", False,
+                   [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")]),
     "Wireshark":  ("open captures (GUI)",  False, _WS),
 }
 
