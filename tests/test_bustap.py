@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import shutil
 import unittest
 from unittest import mock
@@ -437,6 +438,47 @@ class SetupScriptTests(unittest.TestCase):
             moved = [n for n in os.listdir(data) if n.startswith("sessions-from-program-folder-")]
             self.assertEqual(len(moved), 1)
             self.assertTrue(os.path.isdir(os.path.join(data, moved[0], "s1")))
+
+
+class ComListTests(unittest.TestCase):
+    """COM ports beyond pyserial's Ports class (com0com, multiport cards) and the blocked-driver hint."""
+    PNPUTIL = """Microsoft PnP Utility
+
+Instance ID:                ROOT\\COM0COM\\0001
+Device Description:         com0com - bus for serial port pair emulator 1 (COM# <-> COM#)
+Class Name:                 CNCPorts
+Status:                     Problem
+Problem Code:               52 (0x34) [CM_PROB_UNSIGNED_DRIVER]
+
+Instance ID:                ROOT\\COM0COM\\0002
+Device Description:         com0com - bus for serial port pair emulator 2
+Status:                     Started
+"""
+
+    def test_registry_ports_merged_and_sorted(self):
+        class P:
+            def __init__(self, dev):
+                self.device, self.description, self.hwid = dev, f"USB Serial ({dev})", "USB\\VID"
+        fake = types.SimpleNamespace(comports=lambda: [P("COM10"), P("COM3")])
+        reg = {"COM3": "\\Device\\Serial0", "COM5": "\\Device\\com0com10", "CNCB0": "\\Device\\com0com20",
+               "COM12": "\\Device\\MxSer0"}
+        with mock.patch.dict(sys.modules, {"serial.tools.list_ports": fake}), \
+             mock.patch("serial.tools.list_ports", fake, create=True), \
+             mock.patch.object(tools, "serialcomm", return_value=reg):
+            ports = tools.list_com_ports()
+        self.assertEqual([p["device"] for p in ports], ["COM3", "COM5", "COM10", "COM12", "\\\\.\\CNCB0"])
+        self.assertEqual(ports[0]["description"], "USB Serial (COM3)")       # pyserial's text wins
+        self.assertIn("com0com virtual port", ports[1]["description"])
+
+    def test_pnputil_parse_and_unsigned_driver_hint(self):
+        devs = tools.parse_pnputil(self.PNPUTIL)
+        self.assertEqual(len(devs), 2)
+        self.assertTrue(devs[0]["Problem Code"].startswith("52"))
+        with mock.patch.object(tools, "run", return_value=subprocess.CompletedProcess([], 0, self.PNPUTIL, "")), \
+             mock.patch.object(tools, "IS_WIN", True), mock.patch("os.path.isfile", return_value=True):
+            self.assertIn("unsigned", tools.com0com_problem())
+        with mock.patch.object(tools, "device_problems", return_value=[]):
+            self.assertEqual(tools.com0com_problem(), "")
 
 
 class CaptureProblemTests(unittest.TestCase):

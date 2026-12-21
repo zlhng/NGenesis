@@ -196,6 +196,9 @@ class App(tk.Tk):
                 rows.append(("pyserial", "serial I/O", "OK", serial.__version__, True, True))
             except ImportError:
                 rows.append(("pyserial", "serial I/O", "MISSING", "pip install pyserial", False, False))
+            c0c = tools.com0com_problem()
+            if c0c:
+                rows.append(("com0com driver", "virtual COM pairs", "PROBLEM", c0c, True, False))
             problem = tools.capture_problem()
             rows.append(("ethernet", "Ethernet capture", "OK" if not problem else "PROBLEM",
                          problem or "dumpcap lists network interfaces", not problem, not problem))
@@ -259,6 +262,9 @@ class App(tk.Tk):
                 log(f"[{kind}] {idx}. {label}")
             for p in tools.list_com_ports():
                 log(f"[com] {p['device']}  {p['description']}")
+            c0c = tools.com0com_problem()
+            if c0c:
+                log(c0c)
             if tools.find("setupc"):
                 from .connect import com0com_list
                 log(com0com_list())
@@ -365,10 +371,21 @@ class App(tk.Tk):
         log(f"no Ethernet interfaces: {problem}" if problem else "no Ethernet interfaces found")
 
     def _refresh_com(self) -> None:
-        ports = self.com_ports()
-        for cb in (self.ser_app_cb, self.ser_dev_cb):
-            cb.configure(values=ports)
-        self.cap_log.append(f"COM ports: {', '.join(ports) or '(none)'}")
+        def work(log):
+            ports = tools.list_com_ports()
+            for p in ports:
+                log(f"[com] {p['device']}  {p['description']}")
+            if not ports:
+                log("COM ports: (none)")
+            problem = tools.com0com_problem()
+            if problem:
+                log(problem)
+            return [p["device"] for p in ports]
+
+        def done(devices):
+            for cb in (self.ser_app_cb, self.ser_dev_cb):
+                cb.configure(values=devices or [])
+        self.bg(self.cap_log, work, done)
 
     def _select_kind(self, kind: str) -> None:
         if not self._ifaces:

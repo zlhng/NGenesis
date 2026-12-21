@@ -55,6 +55,10 @@ def cmd_doctor(a) -> int:
     problem = tools.capture_problem()
     rows.append({"item": "ethernet", "purpose": "Ethernet capture", "required": True, "ok": not problem,
                  "detail": problem or "dumpcap lists network interfaces"})
+    c0c = tools.com0com_problem()
+    if c0c:
+        rows.append({"item": "com0com driver", "purpose": "virtual COM pairs", "required": False,
+                     "ok": False, "detail": c0c})
     rows.append({"item": "admin", "purpose": "connect, USB capture", "required": False,
                  "ok": tools.is_admin(), "detail": "elevated" if tools.is_admin() else "not elevated"})
     if a.json:
@@ -80,6 +84,9 @@ def cmd_list(a) -> int:
         print("== COM ports")
         for p in tools.list_com_ports():
             print(f"  {p['device']:<10} {p['description']}  [{p['hwid']}]")
+        c0c = tools.com0com_problem()
+        if c0c:
+            print(f"  {c0c}")
         if tools.find("setupc"):
             from .connect import com0com_list
             print("== com0com pairs")

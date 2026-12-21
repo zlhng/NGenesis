@@ -255,9 +255,85 @@ def resolve_ifaces(wanted: List[str], kind: str,
 
 
 def list_com_ports() -> List[dict]:
+    """pyserial's list (Ports/Modem device classes) plus every other serial port Windows has
+    running (com0com pairs, multiport cards), sorted COM1, COM2, ... COM10."""
+    ports: Dict[str, dict] = {}
     try:
         from serial.tools import list_ports
+        for p in list_ports.comports():
+            ports[p.device.upper()] = {"device": p.device, "description": p.description, "hwid": p.hwid}
     except ImportError:
+        pass
+    for name, dev in serialcomm().items():
+        device = name if re.fullmatch(r"COM\d+", name, re.I) else "\\\\.\\" + name   # CNCA0 -> \\.\CNCA0
+        if device.upper() not in ports:
+            kind = "com0com virtual port" if "com0com" in dev.lower() else "serial port"
+            ports[device.upper()] = {"device": device, "description": f"{kind} ({name})", "hwid": dev}
+    return sorted(ports.values(), key=_com_key)
+
+
+def _com_key(p: dict) -> tuple:
+    m = re.fullmatch(r"COM(\d+)", p["device"], re.I)
+    return (0, int(m.group(1)), "") if m else (1, 0, p["device"].upper())
+
+
+def serialcomm() -> Dict[str, str]:
+    """port name -> kernel device, from HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM (all running serial ports)."""
+    if not IS_WIN:
+        return {}
+    import winreg
+    out: Dict[str, str] = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as k:
+            i = 0
+            while True:
+                try:
+                    dev, name, _ = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                out[str(name)] = dev
+                i += 1
+    except OSError:
+        pass
+    return out
+
+
+def parse_pnputil(text: str) -> List[dict]:
+    """Blocks of 'Key: value' lines from pnputil /enum-devices -> [{'Device Description': ..., ...}]."""
+    devices, cur = [], {}
+    for line in text.splitlines() + [""]:
+        if ":" in line and not line.startswith(" "):
+            k, v = line.split(":", 1)
+            cur[k.strip()] = v.strip()
+        elif not line.strip() and cur:
+            if "Instance ID" in cur:
+                devices.append(cur)
+            cur = {}
+    return devices
+
+
+def device_problems(pnp_class: str) -> List[Tuple[str, str]]:
+    """[(device description, problem)] for devices of a PnP class Windows reports a problem for.
+    Uses pnputil (no admin needed; Windows 10 2004+), so empty on older Windows."""
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "pnputil.exe")
+    if not IS_WIN or not os.path.isfile(exe):
         return []
-    return [{"device": p.device, "description": p.description, "hwid": p.hwid}
-            for p in list_ports.comports()]
+    try:
+        out = run([exe, "/enum-devices", "/class", pnp_class], check=False).stdout
+    except OSError:
+        return []
+    return [(d.get("Device Description", d["Instance ID"]), d["Problem Code"])
+            for d in parse_pnputil(out) if d.get("Problem Code")]
+
+
+def com0com_problem() -> str:
+    """Why com0com gives no virtual COM ports ('' when its devices are fine or it is not installed)."""
+    probs = device_problems("CNCPorts")
+    if not probs:
+        return ""
+    code = probs[0][1]
+    if code.startswith("52"):
+        return ("com0com is installed but Windows blocks its driver as unsigned (problem code 52), "
+                "so it has no virtual COM ports. Windows only loads it with Secure Boot off and test "
+                "signing on. Direct COM capture (listen / Y-cable tap) does not need com0com.")
+    return f"com0com devices report a problem ({code}); reinstall com0com (Setup -> Install prerequisites)"
