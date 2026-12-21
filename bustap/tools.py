@@ -164,6 +164,33 @@ def list_capture_interfaces() -> List[tuple]:
     return found
 
 
+_DLL_NOT_FOUND = (0xC0000135, -1073741515)        # STATUS_DLL_NOT_FOUND
+
+
+def capture_problem() -> str:
+    """Why no Ethernet interface can be listed, in words a user can act on ('' when it is fine)."""
+    exe = find("dumpcap")
+    if not exe:
+        return "dumpcap not found: Wireshark is neither bundled nor installed (see Setup)"
+    try:
+        r = run([exe, "-D"], check=False)
+    except OSError as e:
+        return f"dumpcap cannot run: {e}"
+    text = (r.stdout + r.stderr).strip()
+    if r.returncode in _DLL_NOT_FOUND:
+        return (f"dumpcap cannot start: a DLL is missing (usually the Visual C++ runtime). "
+                f"Install vc_redist.x64, or use a package rebuilt with it bundled. [{exe}]")
+    if any(k == "eth" for _n, _l, k in parse_interfaces(r.stdout)):
+        return ""
+    npcap = service_state("npcap")
+    low = text.lower()
+    if npcap == "not installed" or "wpcap" in low or ("npcap" in low and "not" in low):
+        return "Npcap is not installed: Setup tab -> Install prerequisites (needs admin)"
+    if npcap not in ("running", "n/a (not Windows)"):
+        return f"Npcap service is {npcap}: Setup tab -> Start Npcap/USBPcap services (needs admin)"
+    return f"dumpcap lists no network interface (exit {r.returncode}): {text or 'no output'}"
+
+
 def usbpcap_interfaces() -> List[tuple]:
     """USB root hubs straight from USBPcapCMD, whatever Wireshark's extcap folder holds."""
     exe = find("USBPcapCMD")

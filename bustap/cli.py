@@ -52,6 +52,9 @@ def cmd_doctor(a) -> int:
     except ImportError:
         rows.append({"item": "pyserial", "purpose": "serial I/O", "required": True, "ok": False,
                      "detail": "pip install pyserial"})
+    problem = tools.capture_problem()
+    rows.append({"item": "ethernet", "purpose": "Ethernet capture", "required": True, "ok": not problem,
+                 "detail": problem or "dumpcap lists network interfaces"})
     rows.append({"item": "admin", "purpose": "connect, USB capture", "required": False,
                  "ok": tools.is_admin(), "detail": "elevated" if tools.is_admin() else "not elevated"})
     if a.json:
@@ -66,9 +69,13 @@ def cmd_doctor(a) -> int:
 def cmd_list(a) -> int:
     what = set(a.what.split(","))
     if "ifaces" in what:
-        print("== capture interfaces (dumpcap -D)")
-        exe = tools.find("dumpcap")
-        print(tools.run([exe, "-D"], check=False).stdout if exe else "dumpcap not found")
+        print("== capture interfaces")
+        found = tools.list_capture_interfaces()
+        for name, label, kind in found:
+            if kind in ("eth", "usb"):
+                print(f"  [{kind}] {label}")
+        if not any(k == "eth" for _n, _l, k in found):
+            print(f"  no Ethernet interfaces: {tools.capture_problem() or 'none found'}")
     if "com" in what:
         print("== COM ports")
         for p in tools.list_com_ports():

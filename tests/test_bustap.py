@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -379,6 +380,31 @@ class MultiSimulateTests(unittest.TestCase):
         self.assertEqual(len([f for f in os.listdir(sdir) if f.startswith("sim_")]), 2)
 
 
+class CaptureProblemTests(unittest.TestCase):
+    """The empty-interface message must name the real cause, not always 'install Wireshark'."""
+
+    def diagnose(self, rc=0, out="", err="", npcap="running", dumpcap="dumpcap.exe"):
+        with mock.patch.object(tools, "find", return_value=dumpcap), \
+             mock.patch.object(tools, "run", return_value=subprocess.CompletedProcess([], rc, out, err)), \
+             mock.patch.object(tools, "service_state", return_value=npcap):
+            return tools.capture_problem()
+
+    def test_ok_when_ethernet_listed(self):
+        self.assertEqual(self.diagnose(out="1. \\Device\\NPF_{A} (Ethernet)\n"), "")
+
+    def test_no_dumpcap(self):
+        self.assertIn("dumpcap not found", self.diagnose(dumpcap=None))
+
+    def test_missing_vc_runtime(self):
+        self.assertIn("Visual C++", self.diagnose(rc=0xC0000135))
+
+    def test_npcap_not_installed(self):
+        self.assertIn("Npcap is not installed", self.diagnose(rc=1, npcap="not installed"))
+
+    def test_npcap_stopped(self):
+        self.assertIn("Npcap service is stopped", self.diagnose(rc=2, npcap="stopped"))
+
+
 class PrereqTests(unittest.TestCase):
     def test_installers_found_by_kind_newest_wins(self):
         with tempfile.TemporaryDirectory() as d:
@@ -411,7 +437,6 @@ class InterfaceTests(unittest.TestCase):
             tools.resolve_ifaces(["all"], "usb", av[:2])
 
     def test_usb_hubs_from_usbpcapcmd_when_wireshark_has_no_extcap(self):
-        from unittest import mock
         out = "extcap {version=1.5.4.0}\ninterface {value=\\\\.\\USBPcap1}{display=USBPcap1}\n"
         with mock.patch.object(tools, "find", return_value="USBPcapCMD.exe"), \
              mock.patch.object(tools, "run", return_value=subprocess.CompletedProcess([], 0, out, "")):

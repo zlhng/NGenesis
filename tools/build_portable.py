@@ -146,6 +146,23 @@ def find_wireshark(given: str | None) -> str | None:
     return d if os.path.isfile(os.path.join(d, "dumpcap.exe")) else None
 
 
+VC_DLLS = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+           "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "concrt140.dll")
+
+
+def copy_vc_runtime(dest: str) -> list:
+    """Wireshark's exes need the VC++ runtime, which its installer puts in System32, not in its folder.
+    Copy it app-local so dumpcap/tshark start on a PC without vc_redist (e.g. a clean IoT LTSC)."""
+    sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    copied = []
+    for name in VC_DLLS:
+        src = os.path.join(sysdir, name)
+        if os.path.isfile(src) and not os.path.isfile(os.path.join(dest, name)):
+            shutil.copy2(src, dest)
+            copied.append(name)
+    return copied
+
+
 def build(out: str, wireshark: str | None, python_dir: str, make_zip: bool) -> str:
     pkg = os.path.join(os.path.abspath(out), NAME)
     if os.path.exists(pkg):
@@ -169,7 +186,12 @@ def build(out: str, wireshark: str | None, python_dir: str, make_zip: bool) -> s
             os.makedirs(os.path.dirname(ext), exist_ok=True)
             shutil.copy2(usbcmd, ext)
             contents.append("USBPcapCMD extcap")
-    hub = os.path.join(ROOT, "tools", "hub4com")
+        vc = copy_vc_runtime(os.path.join(pkg, "wireshark"))
+        if vc:
+            contents.append("Visual C++ runtime")
+        else:
+            print("note: Visual C++ runtime DLLs not found; dumpcap needs vc_redist.x64 on the target PC")
+    hub =os.path.join(ROOT, "tools", "hub4com")
     if os.path.isdir(hub):
         shutil.copytree(hub, os.path.join(pkg, "tools", "hub4com"))
         contents.append("hub4com")

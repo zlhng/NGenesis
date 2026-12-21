@@ -196,6 +196,9 @@ class App(tk.Tk):
                 rows.append(("pyserial", "serial I/O", "OK", serial.__version__, True, True))
             except ImportError:
                 rows.append(("pyserial", "serial I/O", "MISSING", "pip install pyserial", False, False))
+            problem = tools.capture_problem()
+            rows.append(("ethernet", "Ethernet capture", "OK" if not problem else "PROBLEM",
+                         problem or "dumpcap lists network interfaces", not problem, not problem))
             adm = tools.is_admin()
             rows.append(("admin", "connect, USB capture", "OK" if adm else "—",
                          "elevated" if adm else "not elevated (some Connect actions need it)", True, adm))
@@ -352,9 +355,14 @@ class App(tk.Tk):
             self.iface_list.delete(0, "end")
             for name, label, kind in self._ifaces:
                 self.iface_list.insert("end", f"[{kind.upper()}] {label}")
-            if not self._ifaces:
-                self.cap_log.append("no interfaces: is Wireshark (dumpcap/tshark) installed? See Setup.")
+            if not any(k == "eth" for _n, _l, k in self._ifaces):
+                self.bg(self.cap_log, self._explain_no_eth)
         self.bg(self.cap_log, lambda log: self.load_interfaces(), done)
+
+    @staticmethod
+    def _explain_no_eth(log) -> None:
+        problem = tools.capture_problem()
+        log(f"no Ethernet interfaces: {problem}" if problem else "no Ethernet interfaces found")
 
     def _refresh_com(self) -> None:
         ports = self.com_ports()
