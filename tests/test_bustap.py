@@ -272,6 +272,68 @@ class NoWindowTests(unittest.TestCase):
         self.assertEqual(bad, [], "use tools.run / tools.popen / tools.run_hidden")
 
 
+class ComLikeInterfaceTests(unittest.TestCase):
+    """COM ports listed and picked like Ethernet interfaces: --com all, GUI [COM] rows + All COM."""
+
+    def test_com_all_expands_like_eth_all(self):
+        with mock.patch.object(tools, "list_com_ports", return_value=[{"device": "COM3"}, {"device": "COM5"}]):
+            specs = session.com_specs(["all@115200", "COM5@9600", "COM7"])
+        self.assertEqual([(c.name, c.baud) for c in specs], [("COM3", 115200), ("COM5", 115200), ("COM7", 9600)])
+        with mock.patch.object(tools, "list_com_ports", return_value=[]):
+            with self.assertRaises(SystemExit):
+                session.com_specs(["all"])
+
+    def test_gui_lists_and_captures_com_like_an_interface(self):
+        try:
+            import tkinter
+            tkinter.Tk().destroy()
+        except Exception:
+            self.skipTest("tkinter/display not available")
+        from bustap.gui import App
+        port, conn = line_server()
+        url = f"socket://127.0.0.1:{port}"
+        tmp = tempfile.mkdtemp()
+        with mock.patch.object(tools, "list_capture_interfaces",
+                               return_value=[("\\Device\\NPF_{A}", "Wi-Fi   [\\Device\\NPF_{A}]", "eth")]), \
+             mock.patch.object(tools, "list_com_ports",
+                               return_value=[{"device": url, "description": "test line", "hwid": ""}]), \
+             mock.patch.object(tools, "capture_problem", return_value=""), \
+             mock.patch.object(tools, "com0com_problem", return_value=""):
+            app = App()
+            try:
+                def pump(until, secs=5):
+                    end = time.time() + secs
+                    while not until() and time.time() < end:
+                        app.update()
+                        time.sleep(0.02)
+                app.sessions_root.set(tmp)
+                app.cap_one.set(False)
+                app.cap_echo.set(False)
+                app._refresh_ifaces()
+                pump(lambda: app.iface_list.size() == 2)
+                self.assertTrue(app.iface_list.get(1).startswith("[COM] " + url))
+                app._select_kind("com")
+                self.assertEqual(app.iface_list.curselection(), (1,))
+                app.com_baud.set("115200")
+                app._start_capture()
+                d = app.capture_session.dir
+                line = conn()
+                line.sendall(REP)
+                pump(lambda: False, 0.4)
+                app._stop_capture()
+                meta = os.path.join(d, "session.json")
+                def stopped():
+                    with open(meta) as fh:
+                        return json.load(fh).get("stopped") is not None
+                pump(stopped)
+                line.close()
+            finally:
+                app.destroy()
+        files = session.list_captures(d)
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual([p.data for p in read_packets(os.path.join(d, files[0]))], [REP])
+
+
 class DirectCaptureTests(unittest.TestCase):
     """--com: the PC's own COM ports read directly (socket:// stands in for COM ports)."""
 

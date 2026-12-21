@@ -42,7 +42,7 @@ Double-click **`gui.bat`** (or `bustap gui`). Run as administrator for the Conne
 | Tab | What you do there |
 | --- | --- |
 | Setup | See which tools/services are missing, start Npcap/USBPcap, list interfaces, COM ports, VMs |
-| Capture | Tick interfaces, add serial taps, set rotation, Start/Stop, drop markers while it runs |
+| Capture | Pick Ethernet, USB **and COM ports** in one list (All Ethernet / All USB / All COM, one COM baud), add Y-cable taps or com0com bridges, Windows events, rotation or one file, Start/Stop, drop markers while it runs |
 | Sessions | Browse recordings, double-click a file to open it in Wireshark, split, slice between markers, export |
 | Replay | Send recorded serial frames or TCP payloads and see match/diff per step |
 | Simulate | Learn a device from a capture (or rules / Python handler) and answer on COM, TCP or a VM UART |
@@ -69,6 +69,7 @@ bustap capture --name buyoff --eth "Ethernet 2" --usb \\.\USBPcap1 ^
 
 :: capture straight from this PC's own ports (no com0com)
 bustap capture --eth all --usb all --com COM3@115200       :: every NIC, every USB root hub, listen on COM3
+bustap capture --eth all --usb all --com all@115200        :: ...and listen on every COM port
 bustap capture --com COM3+COM4@9600                        :: Y-cable tap: COM3 hears TX, COM4 hears RX
 
 :: partition

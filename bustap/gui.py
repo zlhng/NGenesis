@@ -260,8 +260,6 @@ class App(tk.Tk):
         def work(log):
             for idx, label, kind in self.load_interfaces():
                 log(f"[{kind}] {idx}. {label}")
-            for p in tools.list_com_ports():
-                log(f"[com] {p['device']}  {p['description']}")
             c0c = tools.com0com_problem()
             if c0c:
                 log(c0c)
@@ -275,8 +273,11 @@ class App(tk.Tk):
         self.bg(self.setup_log, work)
 
     def load_interfaces(self) -> List[tuple]:
-        """[(capture name, label, 'eth'|'usb')] from tshark -D (lists extcap) or dumpcap -D."""
-        return [i for i in tools.list_capture_interfaces() if i[2] in ("eth", "usb")]
+        """[(capture name, label, 'eth'|'usb'|'com')]: Ethernet/USB from tshark/dumpcap -D, then every
+        COM port this PC has (captured in listen mode at the 'COM baud' setting)."""
+        found = [i for i in tools.list_capture_interfaces() if i[2] in ("eth", "usb")]
+        return found + [(p["device"], f"{p['device']}  {p['description']}", "com")
+                        for p in tools.list_com_ports()]
 
     # ------------------------------------------------------------ Capture
     def _tab_capture(self, f: ttk.Frame) -> None:
@@ -288,7 +289,7 @@ class App(tk.Tk):
 
         mid = ttk.Frame(f)
         mid.pack(fill="both", expand=False)
-        lf = ttk.LabelFrame(mid, text="Ethernet / USB interfaces (Ctrl+click to pick several)")
+        lf = ttk.LabelFrame(mid, text="Interfaces: Ethernet, USB, COM (Ctrl+click to pick several)")
         lf.pack(side="left", fill="both", expand=True, **PAD)
         self.iface_list = tk.Listbox(lf, selectmode="extended", height=7, exportselection=False)
         self.iface_list.pack(fill="both", expand=True, **PAD)
@@ -297,8 +298,13 @@ class App(tk.Tk):
         ttk.Button(ib, text="Refresh interfaces", command=self._refresh_ifaces).pack(side="left", **PAD)
         ttk.Button(ib, text="All Ethernet", command=lambda: self._select_kind("eth")).pack(side="left", **PAD)
         ttk.Button(ib, text="All USB", command=lambda: self._select_kind("usb")).pack(side="left", **PAD)
+        ttk.Button(ib, text="All COM", command=lambda: self._select_kind("com")).pack(side="left", **PAD)
+        self.com_baud = tk.StringVar(value="115200")
+        ttk.Label(ib, text="COM baud").pack(side="left", padx=(12, 2))
+        ttk.Combobox(ib, textvariable=self.com_baud, width=8, values=[
+            "9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"]).pack(side="left", **PAD)
 
-        sf = ttk.LabelFrame(mid, text="Serial (COM) sources")
+        sf = ttk.LabelFrame(mid, text="Serial taps and bridges (Y-cable, com0com)")
         sf.pack(side="left", fill="both", expand=True, **PAD)
         self.ser_tv = ttk.Treeview(sf, columns=("mode", "a", "b", "baud"), show="headings", height=4)
         for c, t, wd in (("mode", "Mode", 70), ("a", "Port A", 100), ("b", "Port B", 100), ("baud", "Baud", 70)):
@@ -369,14 +375,24 @@ class App(tk.Tk):
             self.iface_list.delete(0, "end")
             for name, label, kind in self._ifaces:
                 self.iface_list.insert("end", f"[{kind.upper()}] {label}")
+            coms = [n for n, _l, k in self._ifaces if k == "com"]
+            for cb in (self.ser_app_cb, self.ser_dev_cb):
+                cb.configure(values=coms)
             if not any(k == "eth" for _n, _l, k in self._ifaces):
                 self.bg(self.cap_log, self._explain_no_eth)
+            self.bg(self.cap_log, self._explain_com)
         self.bg(self.cap_log, lambda log: self.load_interfaces(), done)
 
     @staticmethod
     def _explain_no_eth(log) -> None:
         problem = tools.capture_problem()
         log(f"no Ethernet interfaces: {problem}" if problem else "no Ethernet interfaces found")
+
+    @staticmethod
+    def _explain_com(log) -> None:
+        problem = tools.com0com_problem()
+        if problem:
+            log(problem)
 
     def _refresh_com(self) -> None:
         def work(log):
@@ -414,11 +430,19 @@ class App(tk.Tk):
 
     def _start_capture(self) -> None:
         from .session import ComSpec, SerialSpec, Session
-        eth = [self._ifaces[i] for i in self.iface_list.curselection()]
+        picked = [self._ifaces[i] for i in self.iface_list.curselection()]
+        eth = [i for i in picked if i[2] in ("eth", "usb")]
+        coms = [i[0] for i in picked if i[2] == "com"]
         serials = [self.ser_tv.item(i, "values") for i in self.ser_tv.get_children()]
+        taken = {c.upper() for c in coms}       # a port picked in the list is not opened twice
+        serials = [x for x in serials if not (x[0] == "listen" and x[1].upper() in taken)]
+        baud = self.com_baud.get().strip()
+        if coms and not baud.isdigit():
+            messagebox.showwarning("BusTap", "COM baud must be a number.")
+            return
         from .winevent import parse_logs
         ev_logs = parse_logs([self.cap_ev_logs.get()]) if self.cap_ev.get() else []
-        if not eth and not serials and not ev_logs:
+        if not eth and not coms and not serials and not ev_logs:
             messagebox.showwarning("BusTap", "Pick at least one interface, add a serial tap, or tick Windows events.")
             return
         try:
@@ -437,6 +461,8 @@ class App(tk.Tk):
         try:
             for name, label, kind in eth:
                 s.add_dumpcap(name, kind, rsec, rmb, tools.friendly(label))
+            for port in coms:
+                s.add_serial_direct(ComSpec(f"{port}@{baud}"), gap, rsec, rmb, self.cap_echo.get())
             for mode, app, dev, baud in serials:
                 if mode == "listen":
                     s.add_serial_direct(ComSpec(f"{app}@{baud}"), gap, rsec, rmb, self.cap_echo.get())

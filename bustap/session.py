@@ -60,6 +60,26 @@ class ComSpec:
         return self.rx if self.tx is None else f"{self.tx}+{self.rx}"
 
 
+def com_specs(items: List[str]) -> List[ComSpec]:
+    """--com values -> ComSpecs; 'all@baud' = listen on every COM port this PC has, like --eth all."""
+    out: List[ComSpec] = []
+    for item in items:
+        port, _, baud = item.strip().partition("@")
+        if port.lower() == "all":
+            ports = [p["device"] for p in tools.list_com_ports()]
+            if not ports:
+                raise SystemExit("error: --com all: no COM ports found on this PC")
+            out += [ComSpec(f"{d}@{baud}" if baud else d) for d in ports]
+        else:
+            out.append(ComSpec(item))
+    seen, uniq = set(), []
+    for c in out:
+        if c.name.upper() not in seen:
+            seen.add(c.name.upper())
+            uniq.append(c)
+    return uniq
+
+
 class Session:
     ONE_FILE = "capture_all.pcapng"
 

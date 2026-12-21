@@ -130,12 +130,12 @@ def cmd_connect(a) -> int:
 # ---------------------------------------------------------------- capture & partition
 
 def cmd_capture(a) -> int:
-    from .session import ComSpec, Session, SerialSpec
+    from .session import Session, SerialSpec, com_specs
     if not (a.eth or a.usb or a.serial or a.com or a.events):
         raise SystemExit("error: give at least one --eth, --usb, --com, --serial or --events source")
     eth = tools.resolve_ifaces(a.eth or [], "eth")
     usb = tools.resolve_ifaces(a.usb or [], "usb")
-    coms = [ComSpec(c) for c in a.com or []]
+    coms = com_specs(a.com or [])
     if a.one_file and (a.rotate_sec or a.rotate_mb):
         raise SystemExit("error: --one-file merges everything at stop; leave out --rotate-sec/--rotate-mb")
     s = Session(a.out, a.name, one_file=a.one_file)
@@ -357,7 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--eth", action="append", help="dumpcap interface (name or number), or 'all'")
     cap.add_argument("--usb", action="append", help=r"USBPcap interface, e.g. \\.\USBPcap1, or 'all'")
     cap.add_argument("--com", action="append",
-                     help="direct COM capture, no com0com: PORT@baud (listen, frames are RX) "
+                     help="direct COM capture, no com0com: PORT@baud (listen, frames are RX), "
+                          "all@baud (every COM port, like --eth all) "
                           "or TXPORT+RXPORT@baud (two-port Y-cable tap)")
     cap.add_argument("--serial", action="append", help="APP_PORT:DEVICE_PORT@baud, e.g. CNCB0:COM1@115200")
     cap.add_argument("--events", action="append", metavar="LOGS",
