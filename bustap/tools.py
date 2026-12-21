@@ -64,8 +64,25 @@ def need(name: str) -> str:
     return p
 
 
+# Console tools (dumpcap, tshark, USBPcapCMD, wevtutil, sc, ...) started from the GUI (pythonw, no
+# console) would each open a black console window. Every helper process BusTap starts goes through
+# popen()/run() so it runs without one; only Wireshark itself, opened on request, shows a window.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_SYS32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+
+
+def popen(args: List[str], **kw) -> subprocess.Popen:
+    kw["creationflags"] = kw.get("creationflags", 0) | NO_WINDOW
+    return subprocess.Popen(args, **kw)
+
+
+def run_hidden(args: List[str], **kw) -> subprocess.CompletedProcess:
+    kw["creationflags"] = kw.get("creationflags", 0) | NO_WINDOW
+    return subprocess.run(args, **kw)
+
+
 def run(args: List[str], check: bool = True, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
-    r = subprocess.run(args, capture_output=True, text=True, cwd=cwd)
+    r = run_hidden(args, capture_output=True, text=True, cwd=cwd)
     if check and r.returncode != 0:
         raise SystemExit(f"error: {' '.join(args)}\n{r.stdout}{r.stderr}")
     return r
@@ -128,20 +145,21 @@ def prereq_present(kind: str) -> bool:
 def install_prereq(kind: str, path: str) -> int:
     """Run one installer and wait. Drivers get a UAC prompt; returns the exit code."""
     if kind == "pyserial":
-        return subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", path]).returncode
+        return run_hidden([sys.executable, "-m", "pip", "install", "--no-index", path]).returncode
     if not IS_WIN:
         raise SystemExit("installers are Windows programs")
     if is_admin():
-        return subprocess.run([path]).returncode
+        return run_hidden([path]).returncode       # the installer's own setup window still shows
     ps = (f"$p = Start-Process -FilePath '{path.replace(chr(39), chr(39) * 2)}' -Verb RunAs -Wait -PassThru; "
           "exit $p.ExitCode")
-    return subprocess.run(["powershell", "-NoProfile", "-Command", ps]).returncode
+    exe = os.path.join(_SYS32, "WindowsPowerShell", "v1.0", "powershell.exe")
+    return run_hidden([exe if os.path.isfile(exe) else "powershell", "-NoProfile", "-Command", ps]).returncode
 
 
 def service_state(name: str) -> str:
     if not IS_WIN:
         return "n/a (not Windows)"
-    r = subprocess.run(["sc", "query", name], capture_output=True, text=True)
+    r = run_hidden(["sc", "query", name], capture_output=True, text=True)
     if r.returncode != 0:
         return "not installed"
     for line in r.stdout.splitlines():
@@ -151,7 +169,7 @@ def service_state(name: str) -> str:
 
 
 def service_start(name: str) -> str:
-    r = subprocess.run(["sc", "start", name], capture_output=True, text=True)
+    r = run_hidden(["sc", "start", name], capture_output=True, text=True)
     return (r.stdout + r.stderr).strip()
 
 

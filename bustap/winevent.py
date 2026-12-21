@@ -67,7 +67,7 @@ def _decode(b: bytes) -> str:
 
 
 def wevtutil(args: List[str]) -> str:
-    r = subprocess.run([tools.need("wevtutil")] + args, capture_output=True)
+    r = tools.run_hidden([tools.need("wevtutil")] + args, capture_output=True)
     if r.returncode != 0:
         raise EventLogError(r.returncode, " ".join(_decode(r.stderr).split()) or f"exit {r.returncode}")
     return _decode(r.stdout)

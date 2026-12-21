@@ -49,6 +49,8 @@ Double-click **`gui.bat`** (or `bustap gui`). Run as administrator for the Conne
 | Connect | Create com0com pairs, set a VirtualBox UART mode, add an IP alias |
 
 The GUI uses tkinter (part of the standard Python installer on Windows) and the same modules as the CLI.
+dumpcap, tshark, USBPcapCMD, wevtutil and the other helper programs run hidden: no console windows pop up
+while listing or capturing (only Wireshark itself opens a window, when you double-click a file).
 
 ## Command line (quick tour)
 

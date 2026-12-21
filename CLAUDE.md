@@ -15,6 +15,8 @@ Spec: https://claude.ai/artifact/9kVL3yhbnDUmMSaTJGVaqV · Whiteboard: https://c
   Serial is the exception (`serialio.py`).
 - External binaries are found only through `tools.find()/tools.need()` (PATH, default install dirs,
   or `BUSTAP_<NAME>` env override). Never hard-code paths elsewhere.
+- Start helper programs only through `tools.run()/run_hidden()/popen()` (no console window; the GUI runs
+  under pythonw and would flash one per program). A test fails on any direct `subprocess` call.
 - Output is always pcapng readable by Wireshark. Serial = LINKTYPE_USER0, direction in `epb_flags`
   (2 = TX app->device, 1 = RX device->app). Keep that contract: replay/simulate/learn depend on it.
   Windows events = LINKTYPE_USER1 (one text line per event, comment = summary), never USER0.

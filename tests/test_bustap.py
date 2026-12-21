@@ -3,6 +3,7 @@ for COM ports and devices. Run: python -m unittest discover -s tests -v"""
 import datetime as dt
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -242,6 +243,33 @@ def line_server():
         time.sleep(0.2)     # pyserial flushes input while it opens the port: don't send before
         return box[0]
     return srv.getsockname()[1], conn
+
+
+class NoWindowTests(unittest.TestCase):
+    """Helper programs (dumpcap, tshark, wevtutil, ...) must start without a console window,
+    or the GUI (pythonw) flashes one black window per program."""
+
+    def test_helpers_add_no_window_flag(self):
+        with mock.patch.object(tools.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "", "")) as r:
+            tools.run(["x"], check=False)
+            self.assertEqual(r.call_args.kwargs["creationflags"] & tools.NO_WINDOW, tools.NO_WINDOW)
+        with mock.patch.object(tools.subprocess, "Popen") as p:
+            tools.popen(["x"], creationflags=0x200)
+            self.assertEqual(p.call_args.kwargs["creationflags"], 0x200 | tools.NO_WINDOW)
+
+    def test_no_module_starts_programs_directly(self):
+        pkg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bustap")
+        bad = []
+        for name in sorted(os.listdir(pkg)):
+            if not name.endswith(".py") or name == "tools.py":
+                continue
+            with open(os.path.join(pkg, name), encoding="utf-8") as fh:
+                for n, text in enumerate(fh, 1):
+                    if re.search(r"subprocess\.(run|Popen|call|check_output|check_call)\(", text) and \
+                            "xdg-open" not in text and "[ws, path]" not in text:   # opening Wireshark: wanted
+                        bad.append(f"{name}:{n}: {text.strip()}")
+        self.assertEqual(bad, [], "use tools.run / tools.popen / tools.run_hidden")
 
 
 class DirectCaptureTests(unittest.TestCase):

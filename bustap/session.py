@@ -115,12 +115,12 @@ class Session:
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if tools.IS_WIN else 0
         stdin = None
         if feeder:
-            f = subprocess.Popen(feeder, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 creationflags=flags)
+            f = tools.popen(feeder, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=flags)
             self.feeders.append(f)
             stdin = f.stdout
-        p = subprocess.Popen(args, stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                             creationflags=flags)
+        p = tools.popen(args, stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        creationflags=flags)
         if stdin:
             stdin.close()          # dumpcap owns the pipe now; it sees EOF when the feeder ends
         self.procs.append(p)
@@ -170,7 +170,7 @@ class Session:
         dev = lambda p: p if p.startswith("\\\\.\\") else "\\\\.\\" + p
         args = [exe, f"--baud={spec.baud}", "--route=0:1", "--route=1:0", "--route=0:2",
                 "--route=1:3", dev(spec.app), dev(spec.dev), dev(tx_hub), dev(rx_hub)]
-        self.procs.append(subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+        self.procs.append(tools.popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
         time.sleep(0.5)
         w = self._serial_writer(spec, rotate_sec, rotate_mb)
         sink = self._sink(w, echo)
