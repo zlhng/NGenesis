@@ -130,7 +130,7 @@ def cmd_connect(a) -> int:
 # ---------------------------------------------------------------- capture & partition
 
 def cmd_capture(a) -> int:
-    from .session import Session, SerialSpec, com_specs
+    from .session import Session, SerialSpec, SizeLimit, com_specs
     if not (a.eth or a.usb or a.serial or a.com or a.events):
         raise SystemExit("error: give at least one --eth, --usb, --com, --serial or --events source")
     eth = tools.resolve_ifaces(a.eth or [], "eth")
@@ -179,6 +179,7 @@ def cmd_capture(a) -> int:
         threading.Thread(target=stdin_loop, daemon=True).start()
     try:
         end = time.time() + a.duration if a.duration else None
+        limit = SizeLimit(SizeLimit.DEFAULT_GB if a.max_gb is None else a.max_gb, a.max_gb is not None)
         while not stop.is_set() and (end is None or time.time() < end):
             time.sleep(0.2)
             dead = [p for p in s.procs if p.poll() is not None]
@@ -186,6 +187,13 @@ def cmd_capture(a) -> int:
                 err = dead[0].stderr.read().decode(errors="replace") if dead[0].stderr else ""
                 print(f"error: a capture process exited: {err.strip()[:500]}", file=sys.stderr)
                 break
+            if limit.due():
+                msg, full = limit.check(s.size_bytes())
+                if msg:
+                    print(msg, file=sys.stderr)
+                if full:
+                    s.meta["stopped_by"] = "size limit"
+                    break
     except KeyboardInterrupt:
         pass
     s.stop()
@@ -373,6 +381,8 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--rotate-sec", type=int, default=0)
     cap.add_argument("--rotate-mb", type=int, default=0)
     cap.add_argument("--duration", type=float, default=0, help="stop after N seconds")
+    cap.add_argument("--max-gb", type=float,
+                     help="stop when the capture reaches N GB (0 = no limit; without it: only warn near 10 GB)")
     cap.add_argument("--quiet", action="store_true", help="don't print serial frames")
     cap.set_defaults(fn=cmd_capture)
 

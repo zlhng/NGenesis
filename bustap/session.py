@@ -6,6 +6,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,6 +26,39 @@ def _safe(s: str) -> str:
 
 def _now_iso(t: Optional[float] = None) -> str:
     return dt.datetime.fromtimestamp(t if t is not None else time.time()).isoformat(timespec="milliseconds")
+
+
+class SizeLimit:
+    """Watches the size of a running capture: warns at 80 % and at the limit, optionally stops there."""
+    GB = 1000 ** 3
+    DEFAULT_GB = 10.0
+    EVERY = 2.0     # seconds between size checks
+
+    def __init__(self, gb: float, stop: bool):
+        self.limit, self.stop = gb * self.GB, stop
+        self._next = 0.8 * self.limit
+        self._due = 0.0
+
+    def due(self) -> bool:
+        now = time.monotonic()
+        if self.limit <= 0 or now < self._due:
+            return False
+        self._due = now + self.EVERY
+        return True
+
+    def check(self, size: int) -> tuple:
+        """(message or "", stop now?). Without stop it warns again at every further multiple of the limit."""
+        if self.limit <= 0 or size < self._next:
+            return "", False
+        used, cap = f"{size / self.GB:.2f} GB", f"{self.limit / self.GB:g} GB"
+        if size < self.limit:
+            self._next = self.limit
+            then = "capture stops there" if self.stop else "capture will keep running"
+            return f"warning: capture is {used}, close to the {cap} limit ({then})", False
+        if self.stop:
+            return f"capture reached the {cap} limit ({used}): stopping", True
+        self._next = (size // self.limit + 1) * self.limit
+        return f"warning: capture is {used}, over the {cap} limit, still recording", False
 
 
 class SerialSpec:
@@ -258,6 +292,16 @@ class Session:
         self.meta["started_iso"] = _now_iso(self.meta["started"])
         self.save()
 
+    def size_bytes(self) -> int:
+        """Bytes recorded so far (os.stat per file: directory listings lag for files still open)."""
+        total = 0
+        for f in list_captures(self.dir) + ["events.jsonl"]:
+            try:
+                total += os.stat(os.path.join(self.dir, f)).st_size
+            except OSError:
+                pass
+        return total
+
     def mark(self, label: str, t: Optional[float] = None) -> None:
         add_marker(self.dir, label, t)
 
@@ -307,6 +351,11 @@ class Session:
             return
         out = os.path.join(self.dir, self.ONE_FILE)
         paths = [os.path.join(self.dir, f) for f in parts]
+        need, free = sum(os.path.getsize(p) for p in paths), shutil.disk_usage(self.dir).free
+        if free < need * 1.05:
+            self.log(f"warning: not enough free disk to merge into one file (needs {need / 1e9:.1f} GB, "
+                     f"{free / 1e9:.1f} GB free), parts kept")
+            return
         exe = tools.find("mergecap")
         try:
             if exe:     # keeps every block of dumpcap/USBPcap files untouched
@@ -315,6 +364,8 @@ class Session:
                 merge_files(paths, out)
         except (SystemExit, OSError, ValueError) as e:
             self.log(f"warning: could not merge into one file, parts kept: {e}")
+            if os.path.exists(out):     # half-written: would count every packet twice next to the parts
+                os.remove(out)
             return
         for p in paths:
             os.remove(p)

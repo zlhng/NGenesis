@@ -52,6 +52,10 @@ The GUI uses tkinter (part of the standard Python installer on Windows) and the 
 dumpcap, tshark, USBPcapCMD, wevtutil and the other helper programs run hidden: no console windows pop up
 while listing or capturing (only Wireshark itself opens a window, when you double-click a file).
 
+**Size limit** (Capture tab, 10 GB): BusTap warns in the log at 80 %, then stops and saves at the limit. Untick
+*Stop capture at the limit* to only be warned. Putting everything in one file needs as much free disk again
+while it merges; if there isn't enough, the separate files are kept.
+
 ## Command line (quick tour)
 
 ```bat
@@ -71,6 +75,7 @@ bustap capture --name buyoff --eth "Ethernet 2" --usb \\.\USBPcap1 ^
 bustap capture --eth all --usb all --com COM3@115200       :: every NIC, every USB root hub, listen on COM3
 bustap capture --eth all --usb all --com all@115200        :: ...and listen on every COM port
 bustap capture --com COM3+COM4@9600                        :: Y-cable tap: COM3 hears TX, COM4 hears RX
+bustap capture --eth all --max-gb 10                        :: stop at 10 GB (without --max-gb: only a warning; 0 = off)
 
 :: partition
 bustap mark sessions\buyoff_20261113-150000 "homing done"

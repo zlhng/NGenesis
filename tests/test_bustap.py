@@ -322,16 +322,113 @@ class ComLikeInterfaceTests(unittest.TestCase):
                 pump(lambda: False, 0.4)
                 app._stop_capture()
                 meta = os.path.join(d, "session.json")
-                def stopped():
-                    with open(meta) as fh:
-                        return json.load(fh).get("stopped") is not None
-                pump(stopped)
+                pump(lambda: not app.cap_stopping, 15)
+                with open(meta) as fh:
+                    self.assertIsNotNone(json.load(fh).get("stopped"))
                 line.close()
             finally:
                 app.destroy()
         files = session.list_captures(d)
         self.assertEqual(len(files), 1, files)
         self.assertEqual([p.data for p in read_packets(os.path.join(d, files[0]))], [REP])
+
+
+class SizeLimitTests(unittest.TestCase):
+    def test_warns_then_stops(self):
+        lim = session.SizeLimit(10, stop=True)
+        gb = session.SizeLimit.GB
+        self.assertEqual(lim.check(7 * gb), ("", False))
+        msg, stop = lim.check(8 * gb)
+        self.assertIn("close to the 10 GB limit", msg)
+        self.assertFalse(stop)
+        self.assertEqual(lim.check(9 * gb), ("", False))      # warned once
+        self.assertTrue(lim.check(10 * gb)[1])
+
+    def test_warn_only_and_off(self):
+        gb = session.SizeLimit.GB
+        lim = session.SizeLimit(10, stop=False)
+        seen = [bool(lim.check(n * gb)[0]) for n in (8, 10, 11, 20, 21)]
+        self.assertEqual(seen, [True, True, False, True, False])
+        self.assertFalse(lim.check(500 * gb)[1])
+        off = session.SizeLimit(0, stop=True)
+        self.assertFalse(off.due())
+        self.assertEqual(off.check(500 * gb), ("", False))
+
+    def capture_cli(self, *extra):
+        from bustap import cli
+        out = tempfile.mkdtemp()
+        port, conn = line_server()
+
+        def feed():
+            line = conn()
+            try:
+                for _ in range(60):
+                    line.sendall(REP * 20)
+                    time.sleep(0.05)
+            except OSError:
+                pass
+            line.close()
+        threading.Thread(target=feed, daemon=True).start()
+        with mock.patch.object(session.SizeLimit, "EVERY", 0.2), self.assertRaises(SystemExit):
+            cli.main(["capture", "--out", out, "--com", f"socket://127.0.0.1:{port}@115200",
+                      "--quiet", "--duration", "3", *extra])
+        d = os.path.join(out, os.listdir(out)[0])
+        with open(os.path.join(d, "session.json")) as fh:
+            return d, json.load(fh)
+
+    def test_cli_stops_at_the_limit_and_keeps_the_data(self):
+        d, meta = self.capture_cli("--max-gb", "0.000002")      # 2 kB
+        self.assertEqual(meta["stopped_by"], "size limit")
+        self.assertLess(meta["stopped"] - meta["started"], 2.9)
+        self.assertGreater(len(list(read_packets(os.path.join(d, meta["files"][0])))), 0)
+
+    def test_cli_only_warns_by_default(self):
+        with mock.patch.object(session.SizeLimit, "DEFAULT_GB", 0.000002):
+            _, meta = self.capture_cli()
+        self.assertNotIn("stopped_by", meta)
+
+    def test_no_disk_for_merge_keeps_parts(self):
+        s = session.Session(tempfile.mkdtemp(), "full", log=lambda m: logs.append(m), one_file=True)
+        logs = []
+        s.start()
+        tcp_capture(os.path.join(s.dir, "eth_a.pcapng"))
+        self.assertGreater(s.size_bytes(), 0)
+        with mock.patch.object(session.shutil, "disk_usage", return_value=types.SimpleNamespace(free=10)):
+            s.stop()
+        self.assertEqual(s.meta["files"], ["eth_a.pcapng"])
+        self.assertIn("not enough free disk", logs[0])
+
+    def test_gui_stops_at_the_limit(self):
+        try:
+            import tkinter
+            tkinter.Tk().destroy()
+        except Exception:
+            self.skipTest("tkinter/display not available")
+        from bustap.gui import App
+        port, conn = line_server()
+        with mock.patch.object(session.SizeLimit, "EVERY", 0.2):
+            app = App()
+            try:
+                app.sessions_root.set(tempfile.mkdtemp())
+                self.assertEqual((app.cap_max_gb.get(), app.cap_max_stop.get()), ("10", True))
+                app.cap_max_gb.set("0.000002")
+                app.cap_echo.set(False)
+                app.ser_tv.insert("", "end", values=("listen", f"socket://127.0.0.1:{port}", "", "115200"))
+                app._start_capture()
+                s = app.capture_session
+                line = conn()
+                line.sendall(REP * 500)
+                end = time.time() + 15
+                while (app.capture_session or app.cap_stopping) and time.time() < end:
+                    app.update()
+                    time.sleep(0.02)
+                line.close()
+                self.assertFalse(app.capture_session or app.cap_stopping)
+                self.assertEqual(str(app.cap_start["state"]), "normal")
+            finally:
+                app.destroy()
+        self.assertEqual(s.meta["stopped_by"], "size limit")
+        self.assertEqual(s.meta["files"], ["capture_all.pcapng"])
 
 
 class DirectCaptureTests(unittest.TestCase):

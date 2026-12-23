@@ -90,6 +90,7 @@ class App(tk.Tk):
         self.sessions_root = tk.StringVar(value=os.path.abspath("sessions"))
         self._ifaces: List[tuple] = []
         self.capture_session = None
+        self.cap_stopping = False
         self.sim = None
         self.sim_thread: Optional[threading.Thread] = None
 
@@ -149,6 +150,9 @@ class App(tk.Tk):
         threading.Thread(target=run, daemon=True).start()
 
     def _on_close(self) -> None:
+        if self.cap_stopping:
+            messagebox.showinfo("BusTap", "Still saving the capture. Close BusTap when it is done.")
+            return
         if self.capture_session and not messagebox.askyesno("BusTap", "A capture is running. Stop it and quit?"):
             return
         if self.capture_session:
@@ -350,6 +354,10 @@ class App(tk.Tk):
         ttk.Label(opt, foreground="gray", text="Logs, comma list: System, Application, pnp (devices added/removed), "
                   "usb (USB connects; off in Windows by default), Security (admin), or any log name. "
                   "Saved as events_*.pcapng + events.jsonl, read-only.").grid(row=4, column=0, columnspan=8, sticky="w", **PAD)
+        self.cap_max_gb, self.cap_max_stop = tk.StringVar(value="10"), tk.BooleanVar(value=True)
+        labeled(opt, "Size limit GB (0 = none)", self.cap_max_gb, 6, row=5)
+        ttk.Checkbutton(opt, text="Stop capture at the limit (unticked: only warn)",
+                        variable=self.cap_max_stop).grid(row=5, column=2, columnspan=4, sticky="w", **PAD)
 
         run = ttk.Frame(f)
         run.pack(fill="x", **PAD)
@@ -429,7 +437,7 @@ class App(tk.Tk):
         self.ser_tv.insert("", "end", values=(mode, a, d, b))
 
     def _start_capture(self) -> None:
-        from .session import ComSpec, SerialSpec, Session
+        from .session import ComSpec, SerialSpec, Session, SizeLimit
         picked = [self._ifaces[i] for i in self.iface_list.curselection()]
         eth = [i for i in picked if i[2] in ("eth", "usb")]
         coms = [i[0] for i in picked if i[2] == "com"]
@@ -448,8 +456,9 @@ class App(tk.Tk):
         try:
             rsec, rmb = int(self.cap_rsec.get() or 0), int(self.cap_rmb.get() or 0)
             gap = float(self.cap_gap.get()) if self.cap_gap.get().strip() else None
+            limit = SizeLimit(float(self.cap_max_gb.get().strip() or 0), self.cap_max_stop.get())
         except ValueError:
-            messagebox.showwarning("BusTap", "Rotation and gap must be numbers.")
+            messagebox.showwarning("BusTap", "Rotation, gap and size limit must be numbers.")
             return
         log = self.logger(self.cap_log)
         if self.cap_one.get() and (rsec or rmb):
@@ -482,7 +491,7 @@ class App(tk.Tk):
             s.stop()
             messagebox.showerror("BusTap", f"Could not start capture:\n{e}")
             return
-        self.capture_session = s
+        self.capture_session, self.cap_limit, self.cap_size = s, limit, s.size_bytes()
         log(f"capturing -> {s.dir}")
         self.cap_start.configure(state="disabled")
         self.cap_stop.configure(state="normal")
@@ -500,23 +509,48 @@ class App(tk.Tk):
             self.cap_log.append(f"error: a capture process exited: {err.strip()[:500]}")
             self._stop_capture()
             return
+        if self.cap_limit.due() or self.cap_limit.limit <= 0:
+            self.cap_size = s.size_bytes()
+            msg, stop = self.cap_limit.check(self.cap_size)
+            if msg:
+                self.cap_log.append(msg)
+                self.status.set(msg)
+            if stop:
+                s.meta["stopped_by"] = "size limit"
+                self._stop_capture()
+                return
         el = int(time.time() - s.meta["started"])
         frames = sum(w._w.packets if w._w else 0 for w in s.writers)
-        self.cap_info.set(f"{el // 60:02d}:{el % 60:02d}  ·  serial frames in current file: {frames}")
+        self.cap_info.set(f"{el // 60:02d}:{el % 60:02d}  ·  {self.cap_size / 1e9:.2f} GB  ·  serial frames in current file: {frames}")
         self.after(500, self._tick_capture)
 
     def _stop_capture(self) -> None:
         s, self.capture_session = self.capture_session, None
         if not s:
             return
-        s.stop()
-        self.cap_log.append(f"stopped. files: {', '.join(s.meta['files']) or '(none)'}")
-        self.cap_start.configure(state="normal")
+        self.cap_stopping = True
         self.cap_stop.configure(state="disabled")
         self.cap_mark_btn.configure(state="disabled")
-        self.cap_info.set("idle")
-        self.status.set(f"saved {s.dir}")
-        self.refresh_sessions()
+        self.cap_info.set("saving…")
+        log = self.logger(self.cap_log)
+
+        def finish(error: str) -> None:
+            self.cap_stopping = False
+            self.cap_start.configure(state="normal")
+            self.cap_info.set("idle")
+            self.status.set(error or f"saved {s.dir}")
+            self.refresh_sessions()
+
+        def work() -> None:     # merging gigabytes takes minutes: never on the Tk thread
+            error = ""
+            try:
+                s.stop()
+                log(f"stopped. files: {', '.join(s.meta['files']) or '(none)'}")
+            except BaseException as e:  # noqa: BLE001
+                error = f"error while saving the capture: {e}"
+                log(error)
+            self.ui(lambda: finish(error))
+        threading.Thread(target=work, daemon=True).start()
 
     def _add_marker(self) -> None:
         if not self.capture_session:
