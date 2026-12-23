@@ -353,7 +353,7 @@ def com0com_problem() -> str:
         return ""
     code = probs[0][1]
     if code.startswith("52"):
-        return ("com0com is installed but Windows blocks its driver as unsigned (problem code 52), "
-                "so it has no virtual COM ports. Windows only loads it with Secure Boot off and test "
-                "signing on. Direct COM capture (listen / Y-cable tap) does not need com0com.")
+        return ("com0com's driver is blocked by Windows (code 52: signature not accepted, usually because "
+                "Secure Boot is on), so there are no virtual COM ports. Only bridge mode needs them; "
+                "real COM ports, listen and Y-cable tap work without com0com.")
     return f"com0com devices report a problem ({code}); reinstall com0com (Setup -> Install prerequisites)"

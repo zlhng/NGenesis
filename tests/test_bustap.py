@@ -656,7 +656,7 @@ Status:                     Started
         self.assertTrue(devs[0]["Problem Code"].startswith("52"))
         with mock.patch.object(tools, "run", return_value=subprocess.CompletedProcess([], 0, self.PNPUTIL, "")), \
              mock.patch.object(tools, "IS_WIN", True), mock.patch("os.path.isfile", return_value=True):
-            self.assertIn("unsigned", tools.com0com_problem())
+            self.assertIn("signature not accepted", tools.com0com_problem())
         with mock.patch.object(tools, "device_problems", return_value=[]):
             self.assertEqual(tools.com0com_problem(), "")
 
